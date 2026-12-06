@@ -222,16 +222,18 @@ class OllamaClient:
         except ValueError as exc:
             return {"ok": False, "model_present": False, "models": [], "error": f"bad JSON: {exc}"}
 
-    def _request_json(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _request_json(
+        self, payload: dict[str, Any], path: str = "/api/chat"
+    ) -> dict[str, Any]:
         last_error: Exception | None = None
         for attempt in range(self.retries + 1):
             try:
                 response = self.session.post(
-                    self._url("/api/chat"), json=payload, timeout=self.timeout
+                    self._url(path), json=payload, timeout=self.timeout
                 )
                 if response.status_code == 404:
                     raise OllamaError(
-                        f"model {self.model!r} is not available on the Ollama server"
+                        f"endpoint {path!r} or model {payload.get('model', self.model)!r} is not available on the Ollama server"
                     )
                 response.raise_for_status()
                 return response.json()
@@ -253,6 +255,42 @@ class OllamaClient:
             if attempt < self.retries:
                 time.sleep(1.5 * (attempt + 1))
         raise OllamaError(f"Ollama request failed after retries: {last_error}")
+
+    def embed(
+        self,
+        texts: str | list[str],
+        model: str | None = None,
+    ) -> list[list[float]]:
+        """Generate embedding vectors via Ollama's ``/api/embed`` endpoint."""
+        embed_model = (model or self.model).strip()
+        if not embed_model:
+            raise OllamaError("no embedding model specified")
+        inputs = [texts] if isinstance(texts, str) else list(texts)
+        if not inputs:
+            return []
+
+        payload = {"model": embed_model, "input": inputs, "truncate": True}
+        try:
+            data = self._request_json(payload, path="/api/embed")
+            vectors = data.get("embeddings")
+            if isinstance(vectors, list) and len(vectors) == len(inputs):
+                return [[float(x) for x in vec] for vec in vectors]
+            raise OllamaError("unexpected /api/embed response format")
+        except OllamaError as exc:
+            # Fallback for older Ollama servers that only expose /api/embeddings.
+            if "404" not in str(exc) and "/api/embed" not in str(exc):
+                raise
+            out: list[list[float]] = []
+            for text in inputs:
+                legacy = self._request_json(
+                    {"model": embed_model, "prompt": text},
+                    path="/api/embeddings",
+                )
+                vec = legacy.get("embedding")
+                if not isinstance(vec, list):
+                    raise OllamaError("unexpected /api/embeddings response format")
+                out.append([float(x) for x in vec])
+            return out
 
     @staticmethod
     def _response_content(data: dict[str, Any]) -> str:

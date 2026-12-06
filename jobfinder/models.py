@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 @dataclass
 class Job:
     title: str
-    url: str
+    url: str = ""
     company: str = ""
     location: str = ""
     source: str = ""
@@ -22,6 +22,45 @@ class Job:
     id: int | None = None
     status: str = "new"
     notion_page_id: str | None = None
+
+    # Unified Freehire-inspired schema fields
+    job_id: str = ""
+    country: str = ""
+    work_mode: str = ""  # remote | hybrid | onsite | unknown
+    employment_type: str = ""
+    experience_level: str = ""  # intern | entry | mid | senior | lead | unknown
+    required_skills: list[str] = field(default_factory=list)
+    salary_min: float | None = None
+    salary_max: float | None = None
+    currency: str = ""
+    original_url: str = ""
+    application_url: str = ""
+    posted_date: str | None = None
+    is_active: bool = True
+    source_type: str = ""
+
+    def __post_init__(self) -> None:
+        raw = self.raw if isinstance(self.raw, dict) else {}
+        if not self.url and self.original_url:
+            self.url = self.original_url
+        if not self.original_url:
+            self.original_url = str(raw.get("original_url") or "") or self.url
+        if not self.application_url:
+            self.application_url = (
+                str(raw.get("application_url") or "")
+                or self.original_url
+                or self.url
+            )
+
+        if self.employment_type and not self.job_type:
+            self.job_type = self.employment_type
+        elif self.job_type and not self.employment_type:
+            self.employment_type = self.job_type
+
+        if self.posted_date and not self.posted_at:
+            self.posted_at = self.posted_date
+        elif self.posted_at and not self.posted_date:
+            self.posted_date = self.posted_at
 
     def display(self) -> str:
         bits = [self.title or "(untitled)"]

@@ -1,0 +1,44 @@
+{
+  "sources": [
+    {
+      "name": "Greenhouse — Example Company",
+      "kind": "greenhouse",
+      "identifier": "example",
+      "company": "Example Company",
+      "enabled": false
+    },
+    {
+      "name": "Lever — Example Company",
+      "kind": "lever",
+      "identifier": "example",
+      "company": "Example Company",
+      "enabled": false,
+      "options": {
+        "region": "us"
+      }
+    },
+    {
+      "name": "Ashby — Example Company",
+      "kind": "ashby",
+      "identifier": "example",
+      "company": "Example Company",
+      "enabled": false,
+      "options": {
+        "include_compensation": true
+      }
+    },
+    {
+      "name": "Workday — Example Company",
+      "kind": "workday",
+      "url": "https://example.wd5.myworkdayjobs.com/en-US/External",
+      "company": "Example Company",
+      "enabled": false,
+      "options": {
+        "fetch_details": true,
+        "max_pages": 3,
+        "page_size": 20,
+        "rate_limit_delay": 0.25
+      }
+    }
+  ]
+}

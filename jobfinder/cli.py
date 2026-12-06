@@ -9,13 +9,15 @@ import sys
 from datetime import date
 
 from .config import Settings
+from .connectors import SourceConfig, fetch_source, load_sources
 from .db import Database
 from .models import AIResult, Job
 from .notion_sync import NotionError, NotionSync
 from .ollama_client import OllamaClient, OllamaError
 from .pipeline import Pipeline
 from .scheduler import build_scheduler, describe_schedule
-from .sources import load_feeds
+from .search import SearchEngine, index_job_embeddings
+from .sources import Feed, load_feeds
 
 log = logging.getLogger("jobfinder")
 
@@ -31,9 +33,26 @@ def setup_logging(level: str = "INFO") -> None:
     logging.getLogger("notion_client").setLevel(logging.ERROR)
 
 
+def _load_all_sources(settings: Settings) -> list[Feed | SourceConfig]:
+    items: list[Feed | SourceConfig] = []
+    if settings.feeds_file.exists():
+        items.extend(load_feeds(settings.feeds_file))
+        # Also pick up any direct ATS entries if placed inside feeds.json
+        for src in load_sources(settings.feeds_file):
+            if src.kind not in {"rss", "atom"}:
+                items.append(src)
+    if (
+        settings.sources_file is not None
+        and settings.sources_file.exists()
+        and settings.sources_file.resolve() != settings.feeds_file.resolve()
+    ):
+        items.extend(load_sources(settings.sources_file))
+    return items
+
+
 def _build(settings: Settings, with_ollama: bool = True, with_notion: bool = True):
     db = Database(settings.db_path)
-    feeds = [] if not settings.feeds_file.exists() else load_feeds(settings.feeds_file)
+    feeds = _load_all_sources(settings)
     ollama = (
         OllamaClient(settings.ollama_url, settings.ollama_model, settings.ollama_timeout)
         if with_ollama and settings.ollama_url and settings.ollama_model
@@ -74,15 +93,28 @@ def cmd_check(args: argparse.Namespace, settings: Settings) -> int:
         ok = False
         print(f"  ✗ {type(exc).__name__}: {exc}")
 
-    print("\n== Feeds ==")
+    print("\n== Feeds & Sources ==")
     try:
         feeds = load_feeds(settings.feeds_file)
-        print(f"  ✓ {len(feeds)} enabled feed(s)")
+        print(f"  ✓ {len(feeds)} enabled RSS/Atom feed(s)")
         for feed in feeds:
             print(f"    - {feed.name}: {feed.url}")
     except Exception as exc:
         ok = False
         print(f"  ✗ {type(exc).__name__}: {exc}")
+    if settings.sources_file and settings.sources_file.exists():
+        try:
+            direct = [
+                s
+                for s in load_sources(settings.sources_file)
+                if s.kind not in {"rss", "atom"} or settings.sources_file.resolve() != settings.feeds_file.resolve()
+            ]
+            print(f"  ✓ {len(direct)} enabled direct source(s) in {settings.sources_file}")
+            for src in direct:
+                print(f"    - [{src.kind}] {src.name}: {src.identifier or src.url}")
+        except Exception as exc:
+            ok = False
+            print(f"  ✗ sources error: {type(exc).__name__}: {exc}")
 
     print("\n== Resume ==")
     if settings.resume_error:
@@ -332,6 +364,143 @@ def cmd_feeds(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def cmd_sources(args: argparse.Namespace, settings: Settings) -> int:
+    import requests
+
+    all_items: list[SourceConfig] = []
+    if settings.feeds_file.exists():
+        all_items.extend(load_sources(settings.feeds_file, include_disabled=True))
+    if (
+        settings.sources_file is not None
+        and settings.sources_file.exists()
+        and settings.sources_file.resolve() != settings.feeds_file.resolve()
+    ):
+        all_items.extend(load_sources(settings.sources_file, include_disabled=True))
+
+    if not all_items:
+        print("No sources configured.")
+        return 0
+
+    session = requests.Session() if args.check else None
+    for src in all_items:
+        state = "enabled" if src.enabled else "disabled"
+        target = src.identifier or src.url
+        if not args.check or not src.enabled or session is None:
+            print(f"- [{state}] ({src.kind}) {src.name}: {target}")
+            continue
+        jobs, err = fetch_source(
+            session,
+            src,
+            timeout=settings.http_timeout,
+            max_bytes=settings.max_feed_bytes,
+        )
+        if err:
+            print(f"✗ ({src.kind}) {src.name}: {err.error}")
+        else:
+            print(f"✓ ({src.kind}) {src.name}: {len(jobs)} job(s)")
+    return 0
+
+
+def cmd_search(args: argparse.Namespace, settings: Settings) -> int:
+    query_text = " ".join(args.query).strip()
+    if not query_text:
+        print("ERROR: search query cannot be empty", file=sys.stderr)
+        return 2
+
+    db = Database(settings.db_path)
+    try:
+        embed_model = args.embed_model if args.embed_model is not None else settings.ollama_embed_model
+        ollama = (
+            OllamaClient(settings.ollama_url, settings.ollama_model, settings.ollama_timeout)
+            if (not args.no_semantic and embed_model and settings.ollama_url)
+            else None
+        )
+        engine = SearchEngine(db, ollama=ollama, embed_model=embed_model)
+        resp = engine.search(
+            query_text,
+            limit=args.limit,
+            include_inactive=args.include_inactive,
+            use_semantic=not args.no_semantic,
+            min_score=args.min_score,
+        )
+        if args.json:
+            payload = {
+                "query": {
+                    "raw": resp.query.raw_query,
+                    "role_terms": resp.query.role_terms,
+                    "skills": resp.query.skills,
+                    "min_years": resp.query.min_years,
+                    "max_years": resp.query.max_years,
+                    "locations": resp.query.locations,
+                    "countries": resp.query.countries,
+                    "work_modes": resp.query.work_modes,
+                    "seniority": resp.query.seniority,
+                    "employment_types": resp.query.employment_types,
+                },
+                "used_semantic": resp.used_semantic,
+                "total_evaluated": resp.total_evaluated,
+                "results": [
+                    {
+                        "id": r.job.id,
+                        "job_id": r.job.job_id,
+                        "score": r.score,
+                        "title": r.job.title,
+                        "company": r.job.company,
+                        "location": r.job.location,
+                        "country": r.job.country,
+                        "work_mode": r.job.work_mode,
+                        "experience_level": r.job.experience_level,
+                        "employment_type": r.job.employment_type,
+                        "required_skills": r.job.required_skills,
+                        "url": r.job.original_url or r.job.url,
+                        "match_reasons": r.match_reasons,
+                        "score_breakdown": r.score_breakdown,
+                    }
+                    for r in resp.results
+                ],
+            }
+            print(json.dumps(payload, indent=2))
+            return 0
+
+        print(
+            f"Parsed filters: roles={resp.query.role_terms} skills={resp.query.skills} "
+            f"countries={resp.query.countries} work_modes={resp.query.work_modes} "
+            f"seniority={resp.query.seniority} max_years={resp.query.max_years}"
+        )
+        if not resp.results:
+            print("No matching jobs found.")
+            return 0
+        for idx, res in enumerate(resp.results, start=1):
+            j = res.job
+            print(
+                f"{idx}. [{res.score:5.1f}] {j.title} @ {j.company or 'Unknown'} "
+                f"[{j.location or 'Unspecified'} | {j.work_mode or 'unknown'}]"
+            )
+            print(f"   Why: {'; '.join(res.match_reasons) or 'text relevance'}")
+            print(f"   URL: {j.original_url or j.url}")
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_reindex(args: argparse.Namespace, settings: Settings) -> int:
+    db = Database(settings.db_path)
+    try:
+        db.rebuild_fts()
+        msg = f"rebuilt FTS5 index for {settings.db_path}"
+        embed_model = args.embed_model if args.embed_model is not None else settings.ollama_embed_model
+        if embed_model:
+            ollama = OllamaClient(
+                settings.ollama_url, settings.ollama_model, settings.ollama_timeout
+            )
+            count = index_job_embeddings(db, ollama, embed_model, limit=args.limit)
+            msg += f"; indexed {count} embedding(s) ({embed_model})"
+        print(msg)
+        return 0
+    finally:
+        db.close()
+
+
 # ----------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="jobfinder", description="AI Job Finder")
@@ -377,6 +546,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("feeds", help="check feed reachability")
     p.set_defaults(func=cmd_feeds)
+
+    p = sub.add_parser("sources", help="list or test all configured RSS and ATS sources")
+    p.add_argument("--check", action="store_true", help="fetch enabled sources to verify reachability")
+    p.set_defaults(func=cmd_sources)
+
+    p = sub.add_parser("search", help="job-aware natural-language search over stored jobs")
+    p.add_argument("query", nargs="+", help="natural-language or keyword search query")
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--min-score", type=float, default=0.0)
+    p.add_argument("--include-inactive", action="store_true")
+    p.add_argument("--no-semantic", action="store_true")
+    p.add_argument("--embed-model", default=None)
+    p.add_argument("--json", action="store_true", help="emit structured JSON results")
+    p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser("reindex", help="rebuild FTS5 index and optionally generate Ollama embeddings")
+    p.add_argument("--limit", type=int, default=200)
+    p.add_argument("--embed-model", default=None)
+    p.set_defaults(func=cmd_reindex)
 
     return parser
 

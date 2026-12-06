@@ -1,4 +1,4 @@
-"""Text, URL and identity normalization helpers."""
+"""Text, URL, identity and unified job-schema normalization helpers."""
 
 from __future__ import annotations
 
@@ -6,8 +6,12 @@ import hashlib
 import html
 import re
 import time
+import uuid
 from datetime import date, datetime, timezone
+from difflib import SequenceMatcher
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from .models import Job
 
 _WS_RE = re.compile(r"\s+")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -31,6 +35,201 @@ _TRACKING_PARAMS = {
 }
 _TRACKING_PREFIXES = ("utm_", "pk_", "mtm_")
 
+_EMPLOYMENT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(full[\s-]?time)\b", re.I), "Full-time"),
+    (re.compile(r"\b(part[\s-]?time)\b", re.I), "Part-time"),
+    (re.compile(r"\b(intern(?:ship)?)\b", re.I), "Internship"),
+    (re.compile(r"\b(contract(?:or)?)\b", re.I), "Contract"),
+    (re.compile(r"\b(freelance)\b", re.I), "Freelance"),
+    (re.compile(r"\b(temp(?:orary)?)\b", re.I), "Temporary"),
+)
+
+_HYBRID_RE = re.compile(r"\bhybrid\b", re.I)
+_REMOTE_MODE_RE = re.compile(
+    r"\b(remote|work from home|wfh|distributed|anywhere|telecommute)\b", re.I
+)
+_ONSITE_RE = re.compile(
+    r"\b(on[\s-]?site|in[\s-]?office|in[\s-]?person)\b", re.I
+)
+
+_COUNTRY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(india|bengaluru|bangalore|hyderabad|pune|mumbai|delhi|"
+            r"new delhi|gurgaon|gurugram|noida|chennai|kolkata|ahmedabad|bharat)\b",
+            re.I,
+        ),
+        "India",
+    ),
+    (
+        re.compile(
+            r"\b(united states|u\.s\.a\.?|usa|san francisco|new york|nyc|"
+            r"seattle|austin|boston|chicago|los angeles|denver|atlanta|"
+            r"california|texas|washington)\b",
+            re.I,
+        ),
+        "United States",
+    ),
+    (
+        re.compile(
+            r"(?:,\s*(?:US|CA|NY|TX|WA|MA|IL|CO|GA|FL|VA|NC|NJ|PA)\b|\bUS\s+only\b)"
+        ),
+        "United States",
+    ),
+    (
+        re.compile(
+            r"\b(united kingdom|u\.k\.|uk|london|manchester|edinburgh|england|britain)\b",
+            re.I,
+        ),
+        "United Kingdom",
+    ),
+    (
+        re.compile(r"\b(canada|toronto|vancouver|montreal|ottawa)\b", re.I),
+        "Canada",
+    ),
+    (
+        re.compile(r"\b(germany|berlin|munich|münchen|frankfurt|hamburg)\b", re.I),
+        "Germany",
+    ),
+    (re.compile(r"\b(france|paris|lyon)\b", re.I), "France"),
+    (re.compile(r"\b(netherlands|amsterdam|rotterdam)\b", re.I), "Netherlands"),
+    (re.compile(r"\b(singapore)\b", re.I), "Singapore"),
+    (
+        re.compile(r"\b(australia|sydney|melbourne|brisbane)\b", re.I),
+        "Australia",
+    ),
+    (re.compile(r"\b(ireland|dublin)\b", re.I), "Ireland"),
+    (re.compile(r"\b(spain|madrid|barcelona)\b", re.I), "Spain"),
+    (re.compile(r"\b(poland|warsaw|krakow)\b", re.I), "Poland"),
+    (re.compile(r"\b(brazil|sao paulo|são paulo)\b", re.I), "Brazil"),
+    (re.compile(r"\b(israel|tel aviv)\b", re.I), "Israel"),
+    (re.compile(r"\b(uae|united arab emirates|dubai|abu dhabi)\b", re.I), "UAE"),
+    (re.compile(r"\b(japan|tokyo)\b", re.I), "Japan"),
+)
+
+_ENTRY_LEVEL_RE = re.compile(
+    r"\b(entry[\s-]?level|junior|jr\.?|graduate|new grad|fresher|trainee|apprentice)\b",
+    re.I,
+)
+_INTERN_LEVEL_RE = re.compile(r"\b(intern|internship)\b", re.I)
+_LEAD_LEVEL_RE = re.compile(
+    r"\b(staff|principal|distinguished|fellow|director|vp|vice president|head of|architect|tech lead|team lead)\b",
+    re.I,
+)
+_SENIOR_LEVEL_RE = re.compile(r"\b(senior|sr\.?|lead|manager)\b", re.I)
+_MID_LEVEL_RE = re.compile(r"\b(mid[\s-]?level|intermediate)\b", re.I)
+
+_YEARS_EXP_PATTERNS = (
+    re.compile(r"(\d{1,2})\s*\+?\s*(?:-|–|to)\s*(\d{1,2})\s*\+?\s*years?", re.I),
+    re.compile(r"(\d{1,2})\s*\+\s*years?", re.I),
+    re.compile(
+        r"(\d{1,2})\s*years?\s*(?:of\s+)?(?:[a-z][a-z\-]*\s+){0,2}experience", re.I
+    ),
+    re.compile(
+        r"(?:minimum|min\.?|at\s+least|requires?|requirement[s]?:?)\s*(?:of\s+)?"
+        r"(\d{1,2})\s*\+?\s*years?",
+        re.I,
+    ),
+)
+
+# Canonical skill -> regex patterns
+_SKILL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("python", re.compile(r"(?<![a-z0-9])python(?![a-z0-9])", re.I)),
+    ("java", re.compile(r"(?<![a-z0-9])java(?![a-z0-9])", re.I)),
+    ("javascript", re.compile(r"(?<![a-z0-9])(?:javascript|js)(?![a-z0-9])", re.I)),
+    ("typescript", re.compile(r"(?<![a-z0-9])(?:typescript|ts)(?![a-z0-9])", re.I)),
+    ("go", re.compile(r"(?<![a-z0-9])golang(?![a-z0-9])|\bGo\b")),
+    ("rust", re.compile(r"(?<![a-z0-9])rust(?![a-z0-9])", re.I)),
+    ("c++", re.compile(r"(?<![a-z0-9])c\+\+(?![a-z0-9])", re.I)),
+    ("c#", re.compile(r"(?<![a-z0-9])c#(?![a-z0-9])", re.I)),
+    ("sql", re.compile(r"(?<![a-z0-9])sql(?![a-z0-9])", re.I)),
+    ("postgresql", re.compile(r"(?<![a-z0-9])postgres(?:ql)?(?![a-z0-9])", re.I)),
+    ("mysql", re.compile(r"(?<![a-z0-9])mysql(?![a-z0-9])", re.I)),
+    ("sqlite", re.compile(r"(?<![a-z0-9])sqlite(?![a-z0-9])", re.I)),
+    ("mongodb", re.compile(r"(?<![a-z0-9])mongo(?:db)?(?![a-z0-9])", re.I)),
+    ("redis", re.compile(r"(?<![a-z0-9])redis(?![a-z0-9])", re.I)),
+    ("kafka", re.compile(r"(?<![a-z0-9])kafka(?![a-z0-9])", re.I)),
+    ("fastapi", re.compile(r"(?<![a-z0-9])fastapi(?![a-z0-9])", re.I)),
+    ("django", re.compile(r"(?<![a-z0-9])django(?![a-z0-9])", re.I)),
+    ("flask", re.compile(r"(?<![a-z0-9])flask(?![a-z0-9])", re.I)),
+    ("node.js", re.compile(r"(?<![a-z0-9])node\.?js(?![a-z0-9])", re.I)),
+    ("react", re.compile(r"(?<![a-z0-9])react(?:\.?js)?(?![a-z0-9])", re.I)),
+    ("next.js", re.compile(r"(?<![a-z0-9])next\.?js(?![a-z0-9])", re.I)),
+    ("vue", re.compile(r"(?<![a-z0-9])vue(?:\.?js)?(?![a-z0-9])", re.I)),
+    ("angular", re.compile(r"(?<![a-z0-9])angular(?![a-z0-9])", re.I)),
+    ("rest apis", re.compile(r"(?<![a-z0-9])rest(?:ful)?\s*apis?(?![a-z0-9])", re.I)),
+    ("graphql", re.compile(r"(?<![a-z0-9])graphql(?![a-z0-9])", re.I)),
+    ("docker", re.compile(r"(?<![a-z0-9])docker(?![a-z0-9])", re.I)),
+    ("kubernetes", re.compile(r"(?<![a-z0-9])(?:kubernetes|k8s)(?![a-z0-9])", re.I)),
+    ("aws", re.compile(r"(?<![a-z0-9])(?:aws|amazon web services)(?![a-z0-9])", re.I)),
+    ("gcp", re.compile(r"(?<![a-z0-9])(?:gcp|google cloud(?: platform)?)(?![a-z0-9])", re.I)),
+    ("azure", re.compile(r"(?<![a-z0-9])azure(?![a-z0-9])", re.I)),
+    ("terraform", re.compile(r"(?<![a-z0-9])terraform(?![a-z0-9])", re.I)),
+    ("linux", re.compile(r"(?<![a-z0-9])linux(?![a-z0-9])", re.I)),
+    ("git", re.compile(r"(?<![a-z0-9])git(?![a-z0-9])", re.I)),
+    ("ci/cd", re.compile(r"(?<![a-z0-9])ci\s*/?\s*cd(?![a-z0-9])", re.I)),
+    ("pytest", re.compile(r"(?<![a-z0-9])pytest(?![a-z0-9])", re.I)),
+    ("pandas", re.compile(r"(?<![a-z0-9])pandas(?![a-z0-9])", re.I)),
+    ("numpy", re.compile(r"(?<![a-z0-9])numpy(?![a-z0-9])", re.I)),
+    ("pytorch", re.compile(r"(?<![a-z0-9])pytorch(?![a-z0-9])", re.I)),
+    ("tensorflow", re.compile(r"(?<![a-z0-9])tensorflow(?![a-z0-9])", re.I)),
+    ("scikit-learn", re.compile(r"(?<![a-z0-9])scikit-?learn(?![a-z0-9])", re.I)),
+    ("html", re.compile(r"(?<![a-z0-9])html5?(?![a-z0-9])", re.I)),
+    ("css", re.compile(r"(?<![a-z0-9])css3?(?![a-z0-9])", re.I)),
+    ("microservices", re.compile(r"(?<![a-z0-9])microservices?(?![a-z0-9])", re.I)),
+    ("spark", re.compile(r"(?<![a-z0-9])(?:apache\s+)?spark(?![a-z0-9])", re.I)),
+    ("airflow", re.compile(r"(?<![a-z0-9])airflow(?![a-z0-9])", re.I)),
+    ("elasticsearch", re.compile(r"(?<![a-z0-9])elasticsearch(?![a-z0-9])", re.I)),
+)
+
+_SKILL_ALIASES = {
+    "js": "javascript",
+    "ts": "typescript",
+    "golang": "go",
+    "postgres": "postgresql",
+    "k8s": "kubernetes",
+    "nodejs": "node.js",
+    "reactjs": "react",
+    "nextjs": "next.js",
+    "rest api": "rest apis",
+    "restful": "rest apis",
+    "restful apis": "rest apis",
+    "cicd": "ci/cd",
+}
+
+_CURRENCY_SYMBOL_MAP = {
+    "$": "USD",
+    "usd": "USD",
+    "us$": "USD",
+    "€": "EUR",
+    "eur": "EUR",
+    "£": "GBP",
+    "gbp": "GBP",
+    "₹": "INR",
+    "inr": "INR",
+    "rs": "INR",
+    "rs.": "INR",
+    "cad": "CAD",
+    "c$": "CAD",
+    "aud": "AUD",
+    "a$": "AUD",
+    "sgd": "SGD",
+    "s$": "SGD",
+}
+
+_SALARY_RANGE_RE = re.compile(
+    r"(?P<cur>US\$|C\$|A\$|S\$|\$|€|£|₹|USD|EUR|GBP|INR|CAD|AUD|SGD|Rs\.?)\s*"
+    r"(?P<min>\d[\d,]*(?:\.\d+)?)\s*(?P<min_k>[kKlL])?"
+    r"(?:\s*(?:-|–|to)\s*"
+    r"(?:US\$|C\$|A\$|S\$|\$|€|£|₹|USD|EUR|GBP|INR|CAD|AUD|SGD|Rs\.?)?\s*"
+    r"(?P<max>\d[\d,]*(?:\.\d+)?)\s*(?P<max_k>[kKlL])?)?",
+    re.I,
+)
+_LPA_RE = re.compile(
+    r"(?P<min>\d+(?:\.\d+)?)\s*(?:(?:-|–|to)\s*(?P<max>\d+(?:\.\d+)?))?\s*LPA\b",
+    re.I,
+)
+
 
 def collapse_ws(value: str) -> str:
     return _WS_RE.sub(" ", (value or "").strip())
@@ -45,7 +244,6 @@ def strip_html(value: str) -> str:
     text = re.sub(r"(?i)</p\s*>", "\n", text)
     text = _HTML_TAG_RE.sub(" ", text)
     text = html.unescape(text)
-    # Collapse horizontal whitespace but preserve paragraph breaks.
     lines = [collapse_ws(line) for line in text.splitlines()]
     return "\n".join(line for line in lines if line).strip()
 
@@ -114,7 +312,23 @@ def fingerprint(title: str, company: str = "", location: str = "", url: str = ""
 
 
 def content_hash(text: str) -> str:
-    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+    return hashlib.sha256(_slug(text).encode("utf-8")).hexdigest()
+
+
+def text_similarity(a: str, b: str) -> float:
+    """Normalized token + sequence similarity in [0.0, 1.0]."""
+    sa = _slug(a)
+    sb = _slug(b)
+    if not sa or not sb:
+        return 0.0
+    if sa == sb:
+        return 1.0
+    tokens_a = set(sa.split())
+    tokens_b = set(sb.split())
+    union = tokens_a | tokens_b
+    jaccard = len(tokens_a & tokens_b) / len(union) if union else 0.0
+    seq = SequenceMatcher(None, sa[:500], sb[:500]).ratio()
+    return 0.6 * jaccard + 0.4 * seq
 
 
 def parse_date(value: object) -> str | None:
@@ -139,7 +353,6 @@ def parse_date(value: object) -> str | None:
         raw = value.strip()
         if not raw:
             return None
-        # Common ISO forms first.
         try:
             return datetime.fromisoformat(raw.replace("Z", "+00:00")).date().isoformat()
         except ValueError:
@@ -160,3 +373,302 @@ def parse_date(value: object) -> str | None:
 
 def is_remote(location: str) -> bool:
     return "remote" in (location or "").casefold() or "anywhere" in (location or "").casefold()
+
+
+def extract_work_mode(
+    location: str = "",
+    title: str = "",
+    description: str = "",
+    explicit: str = "",
+) -> str:
+    """Deterministically classify work mode: remote | hybrid | onsite | unknown."""
+    exp = (explicit or "").strip().casefold()
+    if exp:
+        if "hybrid" in exp:
+            return "hybrid"
+        if "remote" in exp:
+            return "remote"
+        if any(tok in exp for tok in ("onsite", "on-site", "on_site", "office", "person")):
+            return "onsite"
+
+    primary = " ".join(filter(None, [location, title]))
+    if _HYBRID_RE.search(primary):
+        return "hybrid"
+    if _REMOTE_MODE_RE.search(primary):
+        return "remote"
+    if _ONSITE_RE.search(primary):
+        return "onsite"
+
+    snippet = (description or "")[:1500]
+    if _HYBRID_RE.search(snippet):
+        return "hybrid"
+    if _REMOTE_MODE_RE.search(snippet):
+        return "remote"
+    if _ONSITE_RE.search(snippet):
+        return "onsite"
+    return "unknown"
+
+
+def extract_country(location: str = "", work_mode: str = "") -> str:
+    """Deterministically infer country name from a location string."""
+    loc = collapse_ws(location)
+    if not loc:
+        return "Global" if work_mode == "remote" else ""
+    for pattern, country in _COUNTRY_PATTERNS:
+        if pattern.search(loc):
+            return country
+    if re.search(r"\b(worldwide|anywhere|global|distributed)\b", loc, re.I):
+        return "Global"
+    return ""
+
+
+def normalize_employment_type(
+    value: str = "", title: str = "", description: str = ""
+) -> str:
+    """Normalize employment type into canonical labels."""
+    for text in (value, title, (description or "")[:600]):
+        if not text:
+            continue
+        for pattern, label in _EMPLOYMENT_PATTERNS:
+            if pattern.search(text):
+                return label
+    return ""
+
+
+def _min_stated_years(text: str) -> int | None:
+    lowered = (text or "").casefold()
+    found: list[int] = []
+    for pattern in _YEARS_EXP_PATTERNS:
+        for m in pattern.finditer(lowered):
+            if pattern in _YEARS_EXP_PATTERNS[:2]:
+                window = lowered[max(0, m.start() - 60) : m.end() + 60]
+                if not any(
+                    tok in window
+                    for tok in ("experience", "exp.", "background", "working with")
+                ):
+                    continue
+            try:
+                found.append(int(m.group(1)))
+            except (TypeError, ValueError):
+                continue
+    return min(found) if found else None
+
+
+def extract_experience_level(title: str = "", description: str = "") -> str:
+    """Deterministically classify seniority: intern|entry|mid|senior|lead|unknown."""
+    title_text = title or ""
+    if _INTERN_LEVEL_RE.search(title_text):
+        return "intern"
+    if _LEAD_LEVEL_RE.search(title_text):
+        return "lead"
+    if _SENIOR_LEVEL_RE.search(title_text):
+        return "senior"
+    if _ENTRY_LEVEL_RE.search(title_text):
+        return "entry"
+    if _MID_LEVEL_RE.search(title_text):
+        return "mid"
+
+    years = _min_stated_years(f"{title_text}\n{(description or '')[:2000]}")
+    if years is not None:
+        if years <= 2:
+            return "entry"
+        if years <= 5:
+            return "mid"
+        return "senior"
+
+    desc_head = (description or "")[:1000]
+    if _INTERN_LEVEL_RE.search(desc_head):
+        return "intern"
+    if _ENTRY_LEVEL_RE.search(desc_head):
+        return "entry"
+    return "unknown"
+
+
+def normalize_skill_name(skill: str) -> str:
+    cleaned = collapse_ws(skill).casefold()
+    return _SKILL_ALIASES.get(cleaned, cleaned)
+
+
+def extract_skills(
+    title: str = "",
+    description: str = "",
+    extra_skills: list[str] | None = None,
+) -> list[str]:
+    """Deterministically extract canonical technical skills from job text."""
+    text = f"{title or ''}\n{description or ''}"
+    found: list[str] = []
+    seen: set[str] = set()
+
+    for raw in extra_skills or []:
+        norm = normalize_skill_name(str(raw))
+        if norm and norm not in seen:
+            seen.add(norm)
+            found.append(norm)
+
+    for canonical, pattern in _SKILL_PATTERNS:
+        if canonical not in seen and pattern.search(text):
+            seen.add(canonical)
+            found.append(canonical)
+    return found
+
+
+def _scale_salary_number(raw: str, suffix: str | None) -> float | None:
+    try:
+        val = float(raw.replace(",", ""))
+    except ValueError:
+        return None
+    if suffix:
+        suf = suffix.lower()
+        if suf == "k":
+            val *= 1000.0
+        elif suf == "l":
+            val *= 100000.0
+    return val
+
+
+def extract_salary(
+    text: str = "",
+    salary_min: float | None = None,
+    salary_max: float | None = None,
+    currency: str = "",
+) -> tuple[float | None, float | None, str, str]:
+    """Extract normalized ``(salary_min, salary_max, currency, display_text)``."""
+    cur = (currency or "").strip().upper()
+    smin = float(salary_min) if salary_min is not None else None
+    smax = float(salary_max) if salary_max is not None else None
+
+    if smin is None and smax is None and text:
+        lpa = _LPA_RE.search(text)
+        if lpa:
+            smin = float(lpa.group("min")) * 100000.0
+            smax = float(lpa.group("max")) * 100000.0 if lpa.group("max") else smin
+            cur = cur or "INR"
+        else:
+            match = _SALARY_RANGE_RE.search(text)
+            if match:
+                raw_cur = match.group("cur").strip().lower()
+                cur = cur or _CURRENCY_SYMBOL_MAP.get(raw_cur, raw_cur.upper())
+                smin = _scale_salary_number(match.group("min"), match.group("min_k"))
+                if match.group("max"):
+                    smax = _scale_salary_number(match.group("max"), match.group("max_k"))
+                    if (
+                        smin is not None
+                        and smax is not None
+                        and match.group("max_k")
+                        and not match.group("min_k")
+                        and smin < 1000
+                    ):
+                        # Handle "$100 - 130k" where k only appears on upper bound.
+                        smin = _scale_salary_number(match.group("min"), match.group("max_k"))
+
+    display = ""
+    if smin is not None and smax is not None:
+        lo = int(smin) if smin.is_integer() else round(smin, 2)
+        hi = int(smax) if smax.is_integer() else round(smax, 2)
+        display = f"{cur} {lo}-{hi}".strip() if lo != hi else f"{cur} {lo}".strip()
+    elif smin is not None:
+        lo = int(smin) if smin.is_integer() else round(smin, 2)
+        display = f"{cur} {lo}+".strip()
+    elif smax is not None:
+        hi = int(smax) if smax.is_integer() else round(smax, 2)
+        display = f"{cur} up to {hi}".strip()
+    return smin, smax, cur, display
+
+
+def stable_job_id(
+    canonical_url: str = "",
+    source_type: str = "",
+    external_id: str = "",
+    fp: str = "",
+) -> str:
+    """Return a deterministic UUIDv5 identifier for a job."""
+    ext = (external_id or "").strip()
+    stype = (source_type or "").strip().lower()
+    if stype and ext and not ext.startswith(("http://", "https://")):
+        basis = f"ats:{stype}:{ext}"
+    elif canonical_url:
+        basis = f"url:{canonical_url}"
+    else:
+        basis = f"fp:{fp}"
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, basis))
+
+
+def normalize_job(job: Job) -> Job:
+    """Normalize a :class:`Job` onto the unified schema in-place and return it."""
+    raw = job.raw if isinstance(job.raw, dict) else {}
+
+    job.title = collapse_ws(job.title)
+    job.company = collapse_ws(job.company)
+    job.location = collapse_ws(job.location)
+    job.source = collapse_ws(job.source)
+    job.source_type = (
+        job.source_type or str(raw.get("source_type") or "")
+    ).strip().lower()
+
+    original = (job.original_url or str(raw.get("original_url") or "") or job.url).strip()
+    canonical = normalize_url(job.url or original)
+    job.original_url = original or canonical
+    job.url = canonical or original
+    job.application_url = (
+        job.application_url
+        or str(raw.get("application_url") or "")
+        or job.original_url
+        or job.url
+    ).strip()
+
+    posted = parse_date(job.posted_date or job.posted_at)
+    job.posted_date = posted
+    job.posted_at = posted
+
+    explicit_mode = job.work_mode or str(raw.get("work_mode") or "")
+    if not explicit_mode and raw.get("is_remote"):
+        explicit_mode = "remote"
+    job.work_mode = extract_work_mode(
+        location=job.location,
+        title=job.title,
+        description=job.description,
+        explicit=explicit_mode,
+    )
+    if not job.country:
+        job.country = extract_country(job.location, job.work_mode)
+
+    emp = normalize_employment_type(
+        job.employment_type or job.job_type,
+        title=job.title,
+        description=job.description,
+    )
+    job.employment_type = emp or collapse_ws(job.employment_type or job.job_type)
+    job.job_type = job.employment_type
+
+    if not job.experience_level or job.experience_level == "unknown":
+        job.experience_level = extract_experience_level(job.title, job.description)
+
+    job.required_skills = extract_skills(
+        job.title, job.description, extra_skills=job.required_skills
+    )
+
+    smin = job.salary_min if job.salary_min is not None else raw.get("salary_min")
+    smax = job.salary_max if job.salary_max is not None else raw.get("salary_max")
+    cur = job.currency or str(raw.get("currency") or "")
+    smin_n, smax_n, cur_n, sal_display = extract_salary(
+        job.salary or f"{job.title}\n{job.description[:1500]}",
+        salary_min=float(smin) if isinstance(smin, (int, float)) else None,
+        salary_max=float(smax) if isinstance(smax, (int, float)) else None,
+        currency=cur,
+    )
+    job.salary_min = smin_n
+    job.salary_max = smax_n
+    job.currency = cur_n
+    if not job.salary and sal_display:
+        job.salary = sal_display
+
+    if not job.fingerprint:
+        job.fingerprint = fingerprint(job.title, job.company, job.location, job.url)
+    if not job.job_id:
+        job.job_id = stable_job_id(
+            canonical_url=job.url,
+            source_type=job.source_type,
+            external_id=job.external_id,
+            fp=job.fingerprint,
+        )
+    return job

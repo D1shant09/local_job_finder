@@ -8,11 +8,14 @@ import math
 
 import requests
 
+from .connectors import SourceConfig, fetch_source
 from .db import Database
 from .eligibility import evaluate
 from .models import AIResult, Job, RunStats
+from .normalize import normalize_job, normalize_url
 from .notion_sync import NotionSync
 from .ollama_client import OllamaClient, OllamaError
+from .search.embeddings import index_job_embeddings
 from .sources import Feed, SourceError, fetch_feed
 
 log = logging.getLogger("jobfinder.pipeline")
@@ -105,10 +108,17 @@ class Pipeline:
         return profile
 
     # ------------------------------------------------------------------
-    def _default_fetch(self, feed: Feed):
+    def _default_fetch(self, source: Feed | SourceConfig):
+        if isinstance(source, SourceConfig):
+            return fetch_source(
+                self.session,
+                source,
+                timeout=self.settings.http_timeout,
+                max_bytes=self.settings.max_feed_bytes,
+            )
         return fetch_feed(
             self.session,
-            feed,
+            source,
             timeout=self.settings.http_timeout,
             max_bytes=self.settings.max_feed_bytes,
         )
@@ -126,6 +136,22 @@ class Pipeline:
                 stats.errors.append(f"feed {feed.name}: {message}")
                 log.warning("feed %s failed: %s", feed.name, message)
                 continue
+            if (
+                isinstance(feed, SourceConfig)
+                and feed.kind not in {"rss", "atom"}
+                and found
+            ):
+                active_urls = {
+                    normalize_url(j.url) for j in found if (j.url or "").strip()
+                }
+                if active_urls:
+                    deactivated = self.db.mark_inactive_missing(feed.name, active_urls)
+                    if deactivated:
+                        log.info(
+                            "source %s: marked %d closed posting(s) inactive",
+                            feed.name,
+                            deactivated,
+                        )
             fetched_total += len(found)
             log.info("feed %s: %d entries", feed.name, len(found))
             jobs.extend(found[:per_feed])
@@ -225,6 +251,7 @@ class Pipeline:
                 stats.errors.append(f"{job.display()}: {type(exc).__name__}: {exc}")
 
     def _ingest(self, job: Job, stats: RunStats) -> None:
+        normalize_job(job)
         job_id, is_new = self.db.add_job(job)
         job.id = job_id
         if not is_new:
@@ -259,6 +286,16 @@ class Pipeline:
                         f"{job.display()}: {type(exc).__name__}: {exc}"
                     )
                     log.exception("job processing failed: %s", job.display())
+            embed_model = str(getattr(self.settings, "ollama_embed_model", "") or "").strip()
+            if self.ollama is not None and embed_model:
+                try:
+                    indexed = index_job_embeddings(
+                        self.db, self.ollama, embed_model, limit=50
+                    )
+                    if indexed:
+                        log.info("indexed %d job embedding(s) (%s)", indexed, embed_model)
+                except Exception as exc:
+                    log.warning("embedding indexing failed: %s", exc)
         except Exception as exc:
             status = "error"
             stats.errors.append(f"fatal: {type(exc).__name__}: {exc}")

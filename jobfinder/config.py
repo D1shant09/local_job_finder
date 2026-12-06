@@ -18,6 +18,7 @@ from .resume import ResumeError, discover_resume, load_resume_text
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT_ROOT / ".env"
 DEFAULT_FEEDS_FILE = PROJECT_ROOT / "config" / "feeds.json"
+DEFAULT_SOURCES_FILE = PROJECT_ROOT / "config" / "sources.json"
 DEFAULT_DB_PATH = PROJECT_ROOT / "jobfinder.db"
 
 DEFAULT_ALLOWED_LOCATIONS = ["remote", "india"]
@@ -110,12 +111,15 @@ class Settings:
     notion_database_id: str
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
+    ollama_embed_model: str = ""
     ollama_timeout: float = 180.0
     db_path: Path = DEFAULT_DB_PATH
     timezone: str = "UTC"
     schedule_cron: str = "0 9 * * *"
     run_on_start: bool = False
     feeds_file: Path = DEFAULT_FEEDS_FILE
+    sources_file: Path | None = None
+    sources_file_explicit: bool = False
     resume_path: Path | None = None
     resume_text: str = ""
     resume_error: str = ""
@@ -159,17 +163,31 @@ class Settings:
             except Exception as exc:  # defensive: never block startup on a bad file
                 resume_error = f"{type(exc).__name__}: {exc}"
 
+        sources_setting = _get("SOURCES_FILE")
+        sources_file_explicit = bool(sources_setting)
+        if sources_setting:
+            sources_file: Path | None = _resolve_path(
+                sources_setting, DEFAULT_SOURCES_FILE
+            )
+        elif DEFAULT_SOURCES_FILE.exists():
+            sources_file = DEFAULT_SOURCES_FILE
+        else:
+            sources_file = None
+
         return cls(
             notion_token=_get("NOTION_TOKEN"),
             notion_database_id=_get("NOTION_DATABASE_ID") or _get("NOTION_DATA_SOURCE_ID"),
             ollama_url=_get("OLLAMA_URL", "http://localhost:11434").rstrip("/"),
             ollama_model=_get("OLLAMA_MODEL", "qwen2.5:7b"),
+            ollama_embed_model=_get("OLLAMA_EMBED_MODEL"),
             ollama_timeout=_get_float("OLLAMA_TIMEOUT", 180.0),
             db_path=_resolve_path(_get("DB_PATH"), DEFAULT_DB_PATH),
             timezone=_get("SCHEDULE_TIMEZONE") or _get("TZ") or "UTC",
             schedule_cron=_get("SCHEDULE_CRON", "0 9 * * *"),
             run_on_start=_get_bool("RUN_ON_START", False),
             feeds_file=_resolve_path(_get("FEEDS_FILE"), DEFAULT_FEEDS_FILE),
+            sources_file=sources_file,
+            sources_file_explicit=sources_file_explicit,
             resume_path=resume_path,
             resume_text=resume_text,
             resume_error=resume_error,
@@ -220,6 +238,8 @@ class Settings:
             errors.append(f"SCHEDULE_TIMEZONE {self.timezone!r} is not a valid IANA timezone.")
         if not self.feeds_file.exists():
             errors.append(f"Feeds file not found: {self.feeds_file}")
+        if self.sources_file_explicit and self.sources_file and not self.sources_file.exists():
+            errors.append(f"Sources file not found: {self.sources_file}")
         if self.schedule_cron:
             try:
                 from apscheduler.triggers.cron import CronTrigger
@@ -260,7 +280,9 @@ class Settings:
             "notion_database_id": self.notion_database_id,
             "ollama_url": self.ollama_url,
             "ollama_model": self.ollama_model,
+            "ollama_embed_model": self.ollama_embed_model or None,
             "db_path": str(self.db_path),
+            "sources_file": str(self.sources_file) if self.sources_file else None,
             "timezone": self.timezone,
             "schedule_cron": self.schedule_cron,
             "min_match_score": self.min_match_score,

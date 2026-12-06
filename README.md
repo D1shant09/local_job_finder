@@ -179,7 +179,10 @@ make test       # run the test suite
 | `profile` | Derive skills and target roles from the configured resume |
 | `smoke-notion` | Create and archive a live Notion test row |
 | `init-db` | Create or migrate the SQLite database |
-| `feeds` | Check feed reachability |
+| `feeds` | Check RSS/Atom feed reachability |
+| `sources [--check]` | List or verify configured RSS and direct ATS sources |
+| `search "<query>" [--json]` | Job-aware natural-language search across stored jobs |
+| `reindex` | Rebuild FTS5 index and optionally generate Ollama embeddings |
 
 ## Configuration
 
@@ -191,9 +194,11 @@ All settings can be provided through `.env` or process environment variables.
 | `NOTION_DATABASE_ID` | — | Database or data-source ID (required) |
 | `OLLAMA_URL` | `http://localhost:11434` | Ollama base URL |
 | `OLLAMA_MODEL` | `qwen2.5:7b` | Model used for scoring |
+| `OLLAMA_EMBED_MODEL` | — | Optional Ollama embedding model for semantic search (e.g., `nomic-embed-text`) |
 | `OLLAMA_TIMEOUT` | `180` | Per-request timeout in seconds |
 | `DB_PATH` | `jobfinder.db` | SQLite database path |
-| `FEEDS_FILE` | `config/feeds.json` | Feed definitions |
+| `FEEDS_FILE` | `config/feeds.json` | RSS/Atom feed definitions |
+| `SOURCES_FILE` | `config/sources.json` | Direct ATS source definitions (Greenhouse, Lever, Ashby, Workday) |
 | `RESUME_PATH` | auto-detect | Resume file (PDF, TXT, MD or DOCX); auto-detects `resume.pdf`, `resume.txt`, `resume.md`, `resume.docx` |
 | `PROFILE_MODE` | `resume` | `resume`, `merge` or `env` — how skills/target roles are chosen |
 | `MAX_JOBS_PER_RUN` | `200` | Total jobs processed per run, shared across feeds |
@@ -371,14 +376,3 @@ JobFinder/
 | Nothing is synced | Check `python -m jobfinder list`; lower `MIN_MATCH_SCORE`, widen `ALLOWED_LOCATIONS`, or run `python -m jobfinder retry` |
 | Scheduler timezone wrong | Use an IANA name such as `Asia/Kolkata`, not `IST` |
 
-## Security
-
-- Never commit `.env`. It is excluded by `.gitignore`; keep it readable only by
-  your user (`chmod 600 .env`).
-- Resume files are excluded by `.gitignore`. Resume text is sent only to your
-  local Ollama endpoint; raw resume content is never written to Notion — only
-  the AI summary, matched skills and score.
-- Use a Notion integration token with access only to the required database.
-- Rotate the token if it is ever exposed.
-- Logs mask the token, SQL queries are parameterized, feed downloads are size
-  capped, and URLs are scheme-validated before reaching Notion.

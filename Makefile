@@ -1,6 +1,6 @@
 PY := ./venv/bin/python
 
-.PHONY: test check run dry-run schedule retry init-db smoke profile feeds
+.PHONY: test check run dry-run schedule retry init-db smoke profile feeds sources reindex
 
 test:
 	$(PY) -m unittest discover -s tests -t . -v
@@ -25,6 +25,12 @@ init-db:
 
 feeds:
 	$(PY) -m jobfinder feeds
+
+sources:
+	$(PY) -m jobfinder sources
+
+reindex:
+	$(PY) -m jobfinder reindex
 
 profile:
 	$(PY) -m jobfinder profile

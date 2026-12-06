@@ -10,6 +10,8 @@ from pathlib import Path
 import feedparser
 import requests
 
+from .connectors.base import SourceConfig, SourceError
+from .connectors.registry import fetch_source, load_sources
 from .models import Job
 from .normalize import (
     collapse_ws,
@@ -34,12 +36,6 @@ class Feed:
     url: str
     enabled: bool = True
     default_company: str = ""
-
-
-@dataclass
-class SourceError:
-    feed: str
-    error: str
 
 
 def load_feeds(path: str | Path) -> list[Feed]:
