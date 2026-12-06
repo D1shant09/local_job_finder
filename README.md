@@ -1,81 +1,123 @@
 # AI Job Finder
 
-Fetches jobs from RSS feeds, filters them deterministically, scores them with a
-local Ollama model, and writes the good matches into a Notion database.
+An automated job-discovery pipeline: pull jobs from RSS feeds, filter them with
+explainable rules, score them with a local Ollama model, and sync the best
+matches into a Notion database.
 
 ```
 RSS feeds ──► SQLite dedupe ──► eligibility rules ──► Ollama JSON scoring ──► Notion
 ```
 
-## ⚠️ Important note about this project
+## Features
 
-When this review started, `/home/aizard/Documents/JobFinder` contained **only
-`.env` and `venv/` — no source code, tests, README, or git repository**. There
-was nothing to review or run.
+- **RSS/Atom ingestion** with per-feed error isolation and download size limits
+- **Deterministic eligibility rules** for seniority, experience, location, age
+  and blocked companies — every rejection has a reason
+- **Local AI scoring** through Ollama with a strict JSON schema and robust
+  parsing (code fences, prose, 0–1 score scales)
+- **Notion sync** using the current data-source API, with schema-driven payloads
+- **SQLite persistence** with WAL, unique dedupe indexes and a run audit log
+- **Automatic recovery** for failed Notion syncs (exponential backoff) and
+  Ollama outages
+- **Timezone-aware scheduler** with overlap protection and misfire tolerance
+- **No cloud AI required** — everything runs against your local model
 
-The application described below was **reconstructed from the environment**
-(the installed dependencies and the real Notion schema) and then reviewed and
-tested. Do not assume a previous implementation exists elsewhere.
+## Architecture
+
+| Layer | Module | Responsibility |
+| --- | --- | --- |
+| Ingestion | `jobfinder/sources.py` | Fetch and parse RSS/Atom feeds |
+| Normalization | `jobfinder/normalize.py` | Canonical URLs, fingerprints, dates, HTML cleanup |
+| Persistence | `jobfinder/db.py` | SQLite storage, dedupe, status lifecycle, retries |
+| Filtering | `jobfinder/eligibility.py` | Hard eligibility rules |
+| Scoring | `jobfinder/ollama_client.py` | Ollama chat calls and JSON parsing |
+| Sync | `jobfinder/notion_sync.py` | Schema-aware Notion page creation |
+| Orchestration | `jobfinder/pipeline.py` | End-to-end run and recovery |
+| Scheduling | `jobfinder/scheduler.py` | Cron scheduling in an IANA timezone |
+| Interface | `jobfinder/cli.py` | Command-line entry points |
 
 ## Requirements
 
-- Linux, Python 3.10+ (venv here uses 3.14.10)
-- Ollama running locally with the configured model (`qwen2.5:7b` is installed)
-- A Notion integration token whose integration has access to the Jobs database
+- Python 3.10+
+- [Ollama](https://ollama.com/) running locally
+- A Notion integration with access to a Jobs database
 
-## Setup
-
-The virtualenv is already provisioned. To recreate it from scratch:
+## Installation
 
 ```bash
-cd /home/aizard/Documents/JobFinder
+git clone <your-repo-url> JobFinder
+cd JobFinder
 python3 -m venv venv
-./venv/bin/pip install -r requirements.txt
+source venv/bin/activate
+pip install -r requirements.txt
 ```
 
-Configure `.env` (a template is in `.env.example`). The current file points at
-the real database and model:
+Pull the default model (or choose another and set `OLLAMA_MODEL`):
+
+```bash
+ollama pull qwen2.5:7b
+```
+
+Create your configuration:
+
+```bash
+cp .env.example .env
+```
+
+Then edit `.env`. The minimum required values are:
 
 ```dotenv
 NOTION_TOKEN=ntn_...
-NOTION_DATABASE_ID=42efebc8-47e0-80ae-91ef-c2e86b34b4b2
+NOTION_DATABASE_ID=your-database-or-data-source-id
+
 OLLAMA_URL=http://localhost:11434
 OLLAMA_MODEL=qwen2.5:7b
-SCHEDULE_TIMEZONE=Asia/Kolkata
-SCHEDULE_CRON=0 9 * * *
 ```
 
 `NOTION_DATABASE_ID` accepts either a database ID or a data-source ID; both are
 resolved automatically.
 
-## Launch commands
+### Notion setup
+
+1. Create an internal integration in Notion and copy its token.
+2. Open your Jobs database → `•••` → **Connections** → add the integration.
+3. Make sure the database has the expected properties (see
+   [Notion properties](#notion-properties)).
+4. Run `python -m jobfinder discover` to list data sources visible to the token,
+   or `python -m jobfinder check` to validate the configured one.
+
+## Usage
 
 ```bash
-cd /home/aizard/Documents/JobFinder
+# Validate config, SQLite, feeds, Ollama and the Notion schema
+python -m jobfinder check
 
-# 1. Validate everything (config, SQLite, feeds, Ollama, Notion schema)
-./venv/bin/python -m jobfinder check
+# Safe first run: score jobs but do not write to Notion
+DRY_RUN=true python -m jobfinder run
 
-# 2. Safe first run: score jobs but do not write to Notion
-DRY_RUN=true ./venv/bin/python -m jobfinder run
+# Real single run
+python -m jobfinder run
 
-# 3. Real single run
-./venv/bin/python -m jobfinder run
-
-# 4. Run the timezone-aware scheduler in the foreground
-./venv/bin/python -m jobfinder schedule
+# Foreground scheduler (09:00 Asia/Kolkata by default)
+python -m jobfinder schedule
 ```
 
-Background scheduler:
+Run the scheduler in the background:
 
 ```bash
-cd /home/aizard/Documents/JobFinder
 mkdir -p logs
-nohup ./venv/bin/python -m jobfinder schedule >> logs/scheduler.log 2>&1 &
+nohup python -m jobfinder schedule >> logs/scheduler.log 2>&1 &
 ```
 
-Equivalent Make targets: `make check`, `make dry-run`, `make run`,
-`make schedule`, `make test`.
+Equivalent Make targets:
+
+```bash
+make check      # validate everything
+make dry-run    # score without syncing
+make run        # one full cycle
+make schedule   # foreground scheduler
+make test       # run the test suite
+```
 
 ## CLI reference
 
@@ -83,135 +125,187 @@ Equivalent Make targets: `make check`, `make dry-run`, `make run`,
 | --- | --- |
 | `check` | Validate config, DB, feeds, Ollama model and Notion schema |
 | `run` | One fetch → dedupe → filter → score → sync cycle |
-| `retry` | Re-score `ai_failed`/`new` jobs and retry failed Notion syncs |
-| `schedule` | Start the cron scheduler (foreground) |
+| `retry` | Re-score pending jobs and retry failed Notion syncs |
+| `schedule` | Start the cron scheduler in the foreground |
 | `list [--status] [--limit]` | Inspect stored jobs |
 | `schema` | Print the resolved Notion property names and types |
 | `discover` | List Notion data sources visible to the token |
-| `smoke-ollama` | Live model health check + one real scoring call |
+| `smoke-ollama` | Health-check Ollama and run one real scoring call |
 | `smoke-notion` | Create and archive a live Notion test row |
-| `init-db` | Create/migrate the SQLite database |
+| `init-db` | Create or migrate the SQLite database |
 | `feeds` | Check feed reachability |
+
+## Configuration
+
+All settings can be provided through `.env` or process environment variables.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `NOTION_TOKEN` | — | Notion integration token (required) |
+| `NOTION_DATABASE_ID` | — | Database or data-source ID (required) |
+| `OLLAMA_URL` | `http://localhost:11434` | Ollama base URL |
+| `OLLAMA_MODEL` | `qwen2.5:7b` | Model used for scoring |
+| `OLLAMA_TIMEOUT` | `180` | Per-request timeout in seconds |
+| `DB_PATH` | `jobfinder.db` | SQLite database path |
+| `FEEDS_FILE` | `config/feeds.json` | Feed definitions |
+| `MAX_JOBS_PER_RUN` | `200` | Total jobs processed per run, shared across feeds |
+| `MAX_AGE_DAYS` | `30` | Reject jobs older than this |
+| `MAX_YEARS_EXPERIENCE` | `2` | Reject roles requiring more experience |
+| `MIN_MATCH_SCORE` | `70` | Minimum AI score to sync |
+| `SYNC_MAX_ATTEMPTS` | `50` | Maximum Notion retry attempts |
+| `ALLOWED_LOCATIONS` | `remote,india` | Comma-separated accepted locations |
+| `BLOCKED_COMPANIES` | — | Comma-separated company blocklist |
+| `TITLE_BLOCKLIST` | common senior titles | Comma-separated seniority keywords |
+| `USER_SKILLS` | `python,sql,…` | Skills sent to the scoring prompt |
+| `TARGET_ROLES` | `software engineer,…` | Target roles sent to the scoring prompt |
+| `NOTION_STATUS` | `Not started` | Status applied to new Notion rows |
+| `SCHEDULE_TIMEZONE` | `Asia/Kolkata` | IANA timezone for the scheduler |
+| `SCHEDULE_CRON` | `0 9 * * *` | Crontab expression |
+| `RUN_ON_START` | `false` | Run once immediately when the scheduler starts |
+| `DRY_RUN` | `false` | Score without writing to Notion |
+| `LOG_LEVEL` | `INFO` | Logging verbosity |
 
 ## How it works
 
 ### Duplicate handling
+
 A job's identity is `sha256(normalized company | title | location)`. URLs are
-canonicalized first (tracking parameters, fragments, default ports and trailing
-slashes removed). SQLite enforces unique indexes on both fingerprint and URL.
+canonicalized first: tracking parameters, fragments, default ports and trailing
+slashes are removed. SQLite enforces unique indexes on both the fingerprint and
+the canonical URL.
+
 Duplicates only refresh `last_seen` and fill blank fields; they are never
-re-scored or re-synced. On Notion retries, the page is looked up by `Apply URL`
-before creating, so a crash between page creation and the DB update does not
-create a second row.
+re-scored or re-synced. Before creating a Notion page during a retry, the app
+looks up the existing row by `Apply URL`, so a crash between page creation and
+the local DB update cannot create a second row.
 
-### Eligibility (deterministic, explainable)
-Jobs must pass hard rules before the model is consulted:
+### Eligibility
 
-- blocked seniority words (`senior`, `staff`, `principal`, `manager`, …),
-  unless explicitly entry-level (`junior`, `intern`, `graduate`, …)
-- stated experience above `MAX_YEARS_EXPERIENCE` (ranges use the lower bound;
-  “company history of 5–10 years” is not treated as a requirement)
-- jobs older than `MAX_AGE_DAYS`
-- locations outside `ALLOWED_LOCATIONS` (unknown locations are permissive)
-- blocked companies
+Jobs must pass these hard rules before the model is consulted:
+
+- Blocked seniority words (`senior`, `staff`, `principal`, `manager`, …), unless
+  the title is explicitly entry-level (`junior`, `intern`, `graduate`, …)
+- Stated experience above `MAX_YEARS_EXPERIENCE` (ranges use the lower bound)
+- Jobs older than `MAX_AGE_DAYS`
+- Locations outside `ALLOWED_LOCATIONS` (unknown locations are permissive)
+- Blocked companies
 
 Only then does Ollama assign a 0–100 score. A job is synced when the score is at
 least `MIN_MATCH_SCORE`. Rejections store a human-readable reason.
 
 ### Ollama
-Uses `/api/chat` with `format: "json"`, `temperature: 0`, a fixed seed and a
-strict JSON schema. Parsing tolerates code fences and prose around the object,
-handles braces inside strings, clamps scores and normalizes 0–1 scores. Model
-connection errors are retried; jobs are parked as `ai_failed` and retried later
-instead of crashing the run.
 
-### Notion
-Uses `notion-client` 3.1.0 / Notion-Version `2025-09-03`, i.e. the **data-source
-API**. `databases.query()` no longer exists in this version; queries go through
-`data_sources.query()` and pages are created with a `data_source_id` parent.
-Payloads are built from the live schema, so the real database's `"Status "`
-property (trailing space) and `"Data Found"` date column work correctly.
+The client calls `/api/chat` with `format: "json"`, `temperature: 0`, a fixed
+seed and an explicit JSON schema. Parsing tolerates code fences and prose around
+the object, handles braces inside strings, clamps scores, and normalizes 0–1
+scores to 0–100.
 
-| Canonical value | Real property | Type |
+Connection errors are retried. Jobs that cannot be scored are parked as
+`ai_failed` and picked up automatically on the next run instead of stopping the
+pipeline.
+
+### Notion properties
+
+Payloads are built from the live schema, so property order, extra spaces and
+renames are handled automatically. The canonical mapping is:
+
+| Value | Default property | Type |
 | --- | --- | --- |
-| title | `Job Title` | title |
-| company | `Company` | rich_text |
-| url | `Apply URL` | url |
-| source | `Source` | rich_text |
-| posted date | `Data Found` | date |
-| job type | `Job Type` | select |
-| location | `Location` | select |
-| experience | `Experience` | rich_text |
-| score | `Match Score` | number |
-| summary | `AI Summary` | rich_text |
-| matched skills | `Skills Matched` | rich_text |
-| missing skills | `Skills Missing` | rich_text |
-| status | `Status ` | status |
+| Title | `Job Title` | title |
+| Company | `Company` | rich_text |
+| Apply URL | `Apply URL` | url |
+| Source | `Source` | rich_text |
+| Posted date | `Data Found` | date |
+| Job type | `Job Type` | select |
+| Location | `Location` | select |
+| Experience | `Experience` | rich_text |
+| Match score | `Match Score` | number |
+| AI summary | `AI Summary` | rich_text |
+| Matched skills | `Skills Matched` | rich_text |
+| Missing skills | `Skills Missing` | rich_text |
+| Status | `Status ` | status |
 
-### SQLite and failed-sync recovery
-WAL mode, parameterized queries, unique indexes, and a `runs` audit table.
-Each job moves through `new → scored → synced`, with `rejected`, `ai_failed`
-and `sync_failed` as terminal/parked states. Failed syncs get an attempt count
-and exponential backoff (`next_retry_at`, capped at six hours) for up to
-`SYNC_MAX_ATTEMPTS`. Every run first retries due syncs **and re-scores jobs left
-`ai_failed`/`new` by an Ollama outage**; `retry` does the same on demand.
+Text values are chunked below Notion's 2,000-character limit. Select/status
+values are validated against the schema; unknown statuses fall back to the
+first configured option.
+
+### SQLite and recovery
+
+The database uses WAL mode, parameterized queries, unique indexes and a `runs`
+audit table.
+
+Jobs move through `new → scored → synced`, with `rejected`, `ai_failed` and
+`sync_failed` as terminal or parked states. Failed syncs record an attempt count
+and a `next_retry_at` timestamp with exponential backoff capped at six hours.
+
+Every run first retries due syncs and re-scores jobs left pending by an Ollama
+outage. The `retry` command does the same on demand.
 
 ### Scheduler
-APScheduler with an explicit IANA timezone (`SCHEDULE_TIMEZONE`), a crontab
-trigger (`SCHEDULE_CRON`), `max_instances=1` (no overlap), `coalesce=True`
-(no thundering herd after downtime) and a one-hour misfire grace window.
-`RUN_ON_START=true` adds an immediate startup run.
 
-## Tests
+APScheduler runs with an explicit IANA timezone, `max_instances=1` (no overlap),
+`coalesce=True` (no pile-up after downtime) and a one-hour misfire grace window.
+Set `RUN_ON_START=true` to add an immediate startup run.
+
+## Testing
 
 ```bash
-cd /home/aizard/Documents/JobFinder
-./venv/bin/python -m unittest discover -s tests -t . -v
+python -m unittest discover -s tests -t . -v
 ```
 
-**69 unit tests pass.** They cover URL/fingerprint normalization, dedupe,
-eligibility edge cases, SQLite lifecycle/backoff/reopen, Notion payload types
-(including `"Status "`), Ollama JSON extraction/retries/score normalization,
-feed parsing, pipeline orchestration/recovery, config validation and scheduler
-timezone math.
+The suite covers URL and fingerprint normalization, dedupe, eligibility edge
+cases, SQLite lifecycle and backoff, Notion payload types, Ollama JSON
+extraction and retries, feed parsing, pipeline orchestration/recovery, config
+validation and scheduler timezone math.
 
-### What was verified live (2026-12-06)
+Optional live checks against your own services:
 
-- Notion token auth, schema resolution and read access — **PASS**
-- Notion page create, read-back of every property, `Apply URL` duplicate lookup,
-  and archive cleanup — **PASS**
-- Ollama health and real scoring with `qwen2.5:7b` — **PASS**
-- Live RSS fetch (Remotive, 15 entries), dry-run scoring, then a second run that
-  reported 2 duplicates and 0 re-scores — **PASS**
-- Full chain: job → eligibility → real Ollama score (85) → real Notion create →
-  read-back → archive — **PASS**
-- Scheduler process starts and computes the next fire time in `Asia/Kolkata` —
-  **PASS**
+```bash
+python -m jobfinder smoke-ollama   # real model call
+python -m jobfinder smoke-notion   # creates and archives a test row
+```
 
-### Not verified live
+## Project structure
 
-- Waiting for the 09:00 cron fire itself (only startup and next-fire math were
-  tested)
-- A non-dry-run pipeline across all five feeds (would write many rows)
-- Notion rate limiting under high volume
-- Windows/macOS
-
-## Security notes
-
-- `.env` is now mode `600` and `.gitignore` excludes it, `venv/`, `*.db` and logs.
-- Logs mask the Notion token; SQL uses bound parameters; feed downloads are size
-  capped; URLs are scheme-validated before reaching Notion.
-- **Action required:** the token was originally world-readable (`644`) and was
-  printed into this review session. Rotate it in Notion
-  (Settings → Connections → the “AI Job Finder” integration) and update
-  `NOTION_TOKEN` before treating the deployment as secure.
+```
+JobFinder/
+├── config/
+│   └── feeds.json
+├── jobfinder/
+│   ├── cli.py
+│   ├── config.py
+│   ├── db.py
+│   ├── eligibility.py
+│   ├── models.py
+│   ├── normalize.py
+│   ├── notion_sync.py
+│   ├── ollama_client.py
+│   ├── pipeline.py
+│   ├── scheduler.py
+│   └── sources.py
+├── tests/
+├── .env.example
+├── .gitignore
+├── Makefile
+├── README.md
+└── requirements.txt
+```
 
 ## Troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
-| Notion 404 / “Could not find database” | Share the database with the integration (••• → Connections) and verify `NOTION_DATABASE_ID`; run `python -m jobfinder discover` |
+| Notion 404 / “Could not find database” | Share the database with the integration (`•••` → Connections) and verify `NOTION_DATABASE_ID`; run `python -m jobfinder discover` |
 | `model ... is not available` | `ollama pull qwen2.5:7b`, or set `OLLAMA_MODEL` to a model from `ollama list` |
 | Ollama connection refused | Start the daemon: `ollama serve` |
-| Nothing is synced | Check `list`; lower `MIN_MATCH_SCORE`, widen `ALLOWED_LOCATIONS`, or run `retry` |
+| Nothing is synced | Check `python -m jobfinder list`; lower `MIN_MATCH_SCORE`, widen `ALLOWED_LOCATIONS`, or run `python -m jobfinder retry` |
 | Scheduler timezone wrong | Use an IANA name such as `Asia/Kolkata`, not `IST` |
+
+## Security
+
+- Never commit `.env`. It is excluded by `.gitignore`; keep it readable only by
+  your user (`chmod 600 .env`).
+- Use a Notion integration token with access only to the required database.
+- Rotate the token if it is ever exposed.
+- Logs mask the token, SQL queries are parameterized, feed downloads are size
+  capped, and URLs are scheme-validated before reaching Notion.
