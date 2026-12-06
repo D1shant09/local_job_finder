@@ -1,0 +1,29 @@
+{
+  "feeds": [
+    {
+      "name": "We Work Remotely — Programming",
+      "url": "https://weworkremotely.com/categories/remote-programming-jobs.rss",
+      "enabled": true
+    },
+    {
+      "name": "We Work Remotely — All",
+      "url": "https://weworkremotely.com/remote-jobs.rss",
+      "enabled": true
+    },
+    {
+      "name": "Remotive",
+      "url": "https://remotive.com/remote-jobs/feed",
+      "enabled": true
+    },
+    {
+      "name": "Jobicy",
+      "url": "https://jobicy.com/?feed=job_feed",
+      "enabled": true
+    },
+    {
+      "name": "Himalayas",
+      "url": "https://himalayas.app/jobs/rss",
+      "enabled": true
+    }
+  ]
+}

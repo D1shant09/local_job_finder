@@ -1,0 +1,360 @@
+"""Command-line interface."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from datetime import date
+
+from .config import Settings
+from .db import Database
+from .models import AIResult, Job
+from .notion_sync import NotionError, NotionSync
+from .ollama_client import OllamaClient, OllamaError
+from .pipeline import Pipeline
+from .scheduler import build_scheduler, describe_schedule
+from .sources import load_feeds
+
+log = logging.getLogger("jobfinder")
+
+
+def setup_logging(level: str = "INFO") -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("notion_client").setLevel(logging.ERROR)
+
+
+def _build(settings: Settings, with_ollama: bool = True, with_notion: bool = True):
+    db = Database(settings.db_path)
+    feeds = [] if not settings.feeds_file.exists() else load_feeds(settings.feeds_file)
+    ollama = (
+        OllamaClient(settings.ollama_url, settings.ollama_model, settings.ollama_timeout)
+        if with_ollama and settings.ollama_url and settings.ollama_model
+        else None
+    )
+    notion = (
+        NotionSync(
+            settings.notion_token,
+            database_id=settings.notion_database_id,
+            status=settings.notion_status,
+        )
+        if with_notion and settings.notion_token
+        else None
+    )
+    return db, feeds, ollama, notion
+
+
+# ----------------------------------------------------------------------
+def cmd_check(args: argparse.Namespace, settings: Settings) -> int:
+    ok = True
+    errors = settings.validate()
+    print("== Configuration ==")
+    print(json.dumps(settings.redacted(), indent=2))
+    if errors:
+        ok = False
+        print("\nConfiguration errors:")
+        for err in errors:
+            print(f"  ✗ {err}")
+    else:
+        print("  ✓ configuration values are valid")
+
+    print("\n== SQLite ==")
+    try:
+        db = Database(settings.db_path)
+        print(f"  ✓ {settings.db_path} (WAL) counts={db.counts()}")
+        db.close()
+    except Exception as exc:
+        ok = False
+        print(f"  ✗ {type(exc).__name__}: {exc}")
+
+    print("\n== Feeds ==")
+    try:
+        feeds = load_feeds(settings.feeds_file)
+        print(f"  ✓ {len(feeds)} enabled feed(s)")
+        for feed in feeds:
+            print(f"    - {feed.name}: {feed.url}")
+    except Exception as exc:
+        ok = False
+        print(f"  ✗ {type(exc).__name__}: {exc}")
+
+    print("\n== Ollama ==")
+    health = OllamaClient(settings.ollama_url, settings.ollama_model).health()
+    if health.get("ok") and health.get("model_present"):
+        print(f"  ✓ {settings.ollama_url} reachable; model {settings.ollama_model!r} present")
+        print(f"    available: {', '.join(health.get('models', []))}")
+    else:
+        ok = False
+        print(f"  ✗ {health.get('error') or 'model missing'}")
+        if health.get("models"):
+            print(f"    available: {', '.join(health['models'])}")
+
+    print("\n== Notion ==")
+    try:
+        notion = NotionSync(
+            settings.notion_token,
+            database_id=settings.notion_database_id,
+            status=settings.notion_status,
+        )
+        info = notion.check()
+        print(f"  ✓ data source {info['data_source_id']} (database {info['database_id']})")
+        for prop in info["properties"]:
+            print(f"    - {prop['name']!r}: {prop['type']}")
+    except Exception as exc:
+        ok = False
+        print(f"  ✗ {type(exc).__name__}: {exc}")
+        try:
+            found = NotionSync.discover(settings.notion_token)
+            if found:
+                print("    Accessible data sources:")
+                for item in found:
+                    print(f"      {item['data_source_id']}  {item['title']}")
+        except Exception:
+            pass
+
+    print("\nRESULT:", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
+    db, feeds, ollama, notion = _build(settings)
+    try:
+        if not feeds:
+            print(f"ERROR: no feeds loaded from {settings.feeds_file}", file=sys.stderr)
+            return 2
+        pipeline = Pipeline(settings, db, feeds, ollama=ollama, notion=notion)
+        stats = pipeline.run()
+        print(json.dumps(stats.as_dict(), indent=2))
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_retry(args: argparse.Namespace, settings: Settings) -> int:
+    db, feeds, ollama, notion = _build(settings)
+    try:
+        pipeline = Pipeline(settings, db, feeds, ollama=ollama, notion=notion)
+        stats = pipeline.retry_pending(limit=args.limit)
+        print(json.dumps(stats.as_dict(), indent=2))
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_schedule(args: argparse.Namespace, settings: Settings) -> int:
+    db, feeds, ollama, notion = _build(settings)
+    try:
+        pipeline = Pipeline(settings, db, feeds, ollama=ollama, notion=notion)
+        print(describe_schedule(settings))
+        scheduler = build_scheduler(settings, pipeline, blocking=True)
+        print("Scheduler running. Press Ctrl+C to stop.")
+        try:
+            scheduler.start()
+        except (KeyboardInterrupt, SystemExit):
+            print("Scheduler stopped.")
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_list(args: argparse.Namespace, settings: Settings) -> int:
+    db = Database(settings.db_path)
+    try:
+        rows = db.list_jobs(status=args.status, limit=args.limit)
+        if not rows:
+            print("No jobs.")
+            return 0
+        fmt = "{:<6} {:<12} {:<4} {:<42} {:<20} {}"
+        print(fmt.format("ID", "STATUS", "AI", "TITLE", "COMPANY", "URL"))
+        for row in rows:
+            print(
+                fmt.format(
+                    row["id"],
+                    row["status"],
+                    row["ai_score"] if row["ai_score"] is not None else "-",
+                    (row["title"] or "")[:42],
+                    (row["company"] or "")[:20],
+                    (row["url"] or "")[:70],
+                )
+            )
+        print(f"\nCounts: {db.counts()}")
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_schema(args: argparse.Namespace, settings: Settings) -> int:
+    notion = NotionSync(
+        settings.notion_token,
+        database_id=settings.notion_database_id,
+        status=settings.notion_status,
+    )
+    print(json.dumps(notion.check(), indent=2))
+    return 0
+
+
+def cmd_discover(args: argparse.Namespace, settings: Settings) -> int:
+    found = NotionSync.discover(settings.notion_token)
+    if not found:
+        print("No accessible data sources. Share the database with your integration.")
+        return 1
+    for item in found:
+        print(f"{item['data_source_id']}  {item['title']}")
+    return 0
+
+
+def _sample_job() -> Job:
+    return Job(
+        title="Junior Backend Engineer",
+        company="QA Test Co",
+        location="Remote",
+        url="https://example.com/jobfinder-qa-smoke-test",
+        source="qa-smoke-test",
+        description="Entry level Python and SQL role. 0-2 years experience.",
+        job_type="Full-time",
+        posted_at=date.today().isoformat(),
+    )
+
+
+def _sample_ai() -> AIResult:
+    return AIResult(
+        score=88,
+        eligible=True,
+        summary="QA smoke test row created by the jobfinder CLI.",
+        skills_matched=["python", "sql"],
+        skills_missing=["docker"],
+        job_type="Full-time",
+        experience="0-2 years",
+    )
+
+
+def cmd_smoke_notion(args: argparse.Namespace, settings: Settings) -> int:
+    notion = NotionSync(
+        settings.notion_token,
+        database_id=settings.notion_database_id,
+        status=settings.notion_status,
+    )
+    page_id = None
+    try:
+        info = notion.check()
+        print(f"resolved data source: {info['data_source_id']}")
+        page_id = notion.create_page(_sample_job(), _sample_ai())
+        print(f"created page: {page_id}")
+        return 0
+    finally:
+        if page_id and not args.keep:
+            try:
+                notion.archive_page(page_id)
+                print(f"archived test page: {page_id}")
+            except Exception as exc:
+                print(f"WARNING: could not archive {page_id}: {exc}")
+
+
+def cmd_smoke_ollama(args: argparse.Namespace, settings: Settings) -> int:
+    client = OllamaClient(settings.ollama_url, settings.ollama_model, settings.ollama_timeout)
+    health = client.health()
+    print(json.dumps(health, indent=2))
+    if not health.get("ok") or not health.get("model_present"):
+        return 1
+    try:
+        result = client.score_job(_sample_job(), settings.profile())
+    except OllamaError as exc:
+        print(f"FAIL: {exc}")
+        return 1
+    print(json.dumps(result.raw, indent=2))
+    print(f"normalized: score={result.score} eligible={result.eligible} summary={result.summary!r}")
+    return 0
+
+
+def cmd_init_db(args: argparse.Namespace, settings: Settings) -> int:
+    db = Database(settings.db_path)
+    print(f"initialized {settings.db_path} (counts={db.counts()})")
+    db.close()
+    return 0
+
+
+def cmd_feeds(args: argparse.Namespace, settings: Settings) -> int:
+    import requests
+
+    feeds = load_feeds(settings.feeds_file)
+    session = requests.Session()
+    for feed in feeds:
+        try:
+            with session.get(feed.url, timeout=settings.http_timeout, stream=True) as response:
+                response.raise_for_status()
+                print(f"✓ {response.status_code} {feed.name}: {feed.url}")
+        except Exception as exc:
+            print(f"✗ {feed.name}: {type(exc).__name__}: {exc}")
+    return 0
+
+
+# ----------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="jobfinder", description="AI Job Finder")
+    parser.add_argument("--log-level", default=None, help="DEBUG/INFO/WARNING/ERROR")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("check", help="validate config, SQLite, feeds, Ollama and Notion")
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("run", help="run one fetch/filter/score/sync cycle")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("retry", help="retry scoring and failed Notion syncs")
+    p.add_argument("--limit", type=int, default=100)
+    p.set_defaults(func=cmd_retry)
+
+    p = sub.add_parser("schedule", help="run the cron scheduler in the foreground")
+    p.set_defaults(func=cmd_schedule)
+
+    p = sub.add_parser("list", help="list stored jobs")
+    p.add_argument("--status", default=None)
+    p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("schema", help="print the resolved Notion schema")
+    p.set_defaults(func=cmd_schema)
+
+    p = sub.add_parser("discover", help="list Notion data sources visible to the token")
+    p.set_defaults(func=cmd_discover)
+
+    p = sub.add_parser("smoke-notion", help="create and archive a live Notion test row")
+    p.add_argument("--keep", action="store_true", help="do not archive the test row")
+    p.set_defaults(func=cmd_smoke_notion)
+
+    p = sub.add_parser("smoke-ollama", help="run one live Ollama scoring call")
+    p.set_defaults(func=cmd_smoke_ollama)
+
+    p = sub.add_parser("init-db", help="create/migrate the SQLite database")
+    p.set_defaults(func=cmd_init_db)
+
+    p = sub.add_parser("feeds", help="check feed reachability")
+    p.set_defaults(func=cmd_feeds)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    settings = Settings.from_env()
+    level = args.log_level or settings.log_level
+    setup_logging(level)
+
+    try:
+        return int(args.func(args, settings))
+    except (NotionError, OllamaError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
