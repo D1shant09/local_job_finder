@@ -13,6 +13,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from .resume import ResumeError, discover_resume, load_resume_text
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT_ROOT / ".env"
 DEFAULT_FEEDS_FILE = PROJECT_ROOT / "config" / "feeds.json"
@@ -114,6 +116,9 @@ class Settings:
     schedule_cron: str = "0 9 * * *"
     run_on_start: bool = False
     feeds_file: Path = DEFAULT_FEEDS_FILE
+    resume_path: Path | None = None
+    resume_text: str = ""
+    resume_error: str = ""
     max_jobs_per_run: int = 200
     max_age_days: int = 30
     max_years_experience: int = 2
@@ -124,6 +129,7 @@ class Settings:
     max_feed_bytes: int = 8_000_000
     log_level: str = "INFO"
     dry_run: bool = False
+    profile_mode: str = "resume"
     allowed_locations: list[str] = field(
         default_factory=lambda: list(DEFAULT_ALLOWED_LOCATIONS)
     )
@@ -136,6 +142,23 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        resume_setting = _get("RESUME_PATH")
+        resume_path: Path | None
+        if resume_setting:
+            resume_path = _resolve_path(resume_setting, PROJECT_ROOT / "resume.txt")
+        else:
+            resume_path = discover_resume(PROJECT_ROOT)
+
+        resume_text = ""
+        resume_error = ""
+        if resume_path is not None:
+            try:
+                resume_text = load_resume_text(resume_path)
+            except ResumeError as exc:
+                resume_error = str(exc)
+            except Exception as exc:  # defensive: never block startup on a bad file
+                resume_error = f"{type(exc).__name__}: {exc}"
+
         return cls(
             notion_token=_get("NOTION_TOKEN"),
             notion_database_id=_get("NOTION_DATABASE_ID") or _get("NOTION_DATA_SOURCE_ID"),
@@ -147,6 +170,9 @@ class Settings:
             schedule_cron=_get("SCHEDULE_CRON", "0 9 * * *"),
             run_on_start=_get_bool("RUN_ON_START", False),
             feeds_file=_resolve_path(_get("FEEDS_FILE"), DEFAULT_FEEDS_FILE),
+            resume_path=resume_path,
+            resume_text=resume_text,
+            resume_error=resume_error,
             max_jobs_per_run=_get_int("MAX_JOBS_PER_RUN", 200),
             max_age_days=_get_int("MAX_AGE_DAYS", 30),
             max_years_experience=_get_int("MAX_YEARS_EXPERIENCE", 2),
@@ -157,6 +183,7 @@ class Settings:
             max_feed_bytes=_get_int("MAX_FEED_BYTES", 8_000_000),
             log_level=_get("LOG_LEVEL", "INFO").upper(),
             dry_run=_get_bool("DRY_RUN", False),
+            profile_mode=_get("PROFILE_MODE", "resume").lower(),
             allowed_locations=_get_list("ALLOWED_LOCATIONS", DEFAULT_ALLOWED_LOCATIONS),
             blocked_companies=_get_list("BLOCKED_COMPANIES"),
             title_blocklist=_get_list("TITLE_BLOCKLIST", DEFAULT_TITLE_BLOCKLIST),
@@ -200,14 +227,29 @@ class Settings:
                 CronTrigger.from_crontab(self.schedule_cron)
             except Exception as exc:
                 errors.append(f"SCHEDULE_CRON {self.schedule_cron!r} is invalid: {exc}")
+        if self.resume_error:
+            errors.append(self.resume_error)
+        elif self.resume_path is not None and not self.resume_path.exists():
+            errors.append(f"Resume file not found: {self.resume_path}")
+        if self.profile_mode not in {"resume", "merge", "env"}:
+            errors.append("PROFILE_MODE must be one of: resume, merge, env.")
         return errors
 
-    def profile(self) -> dict[str, object]:
+    def profile(
+        self,
+        skills: list[str] | None = None,
+        target_roles: list[str] | None = None,
+        years_experience: int | None = None,
+    ) -> dict[str, object]:
         return {
-            "skills": self.user_skills,
-            "target_roles": self.target_roles,
+            "skills": list(skills) if skills is not None else list(self.user_skills),
+            "target_roles": (
+                list(target_roles) if target_roles is not None else list(self.target_roles)
+            ),
             "allowed_locations": self.allowed_locations,
             "max_years_experience": self.max_years_experience,
+            "years_experience": years_experience,
+            "resume": self.resume_text,
         }
 
     def redacted(self) -> dict[str, object]:
@@ -224,5 +266,8 @@ class Settings:
             "min_match_score": self.min_match_score,
             "max_years_experience": self.max_years_experience,
             "allowed_locations": self.allowed_locations,
+            "resume_path": str(self.resume_path) if self.resume_path else None,
+            "resume_chars": len(self.resume_text),
+            "profile_mode": self.profile_mode,
             "dry_run": self.dry_run,
         }

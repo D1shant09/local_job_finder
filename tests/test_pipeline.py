@@ -12,13 +12,31 @@ from jobfinder.sources import Feed
 
 
 class FakeOllama:
-    def __init__(self, score=90, fail=False):
+    def __init__(self, score=90, fail=False, derived=None):
         self.score = score
         self.fail = fail
         self.calls = 0
+        self.extract_calls = 0
+        self.last_profile = None
+        self.derived = derived or {
+            "skills": ["python", "sql"],
+            "target_roles": ["backend engineer"],
+            "years_experience": 2,
+            "seniority": "junior",
+            "locations": ["Remote"],
+        }
+
+    def extract_profile(self, resume):
+        self.extract_calls += 1
+        if self.fail:
+            from jobfinder.ollama_client import OllamaError
+
+            raise OllamaError("profile model exploded")
+        return dict(self.derived)
 
     def score_job(self, job, profile):
         self.calls += 1
+        self.last_profile = profile
         if self.fail:
             from jobfinder.ollama_client import OllamaError
 
@@ -246,6 +264,69 @@ class PipelineTests(unittest.TestCase):
         _, stats = self.run_pipeline(jobs)
         self.assertEqual(stats.new, 0)
         self.assertEqual(stats.duplicates, 1)
+
+    def test_resume_profile_is_derived_and_cached(self):
+        self.settings.resume_text = "Jane Doe\nRust systems engineer, 3 years."
+        self.settings.profile_mode = "resume"
+        ollama = FakeOllama(
+            derived={
+                "skills": ["rust", "linux"],
+                "target_roles": ["systems engineer"],
+                "years_experience": 3,
+                "seniority": "mid",
+                "locations": ["Remote"],
+            }
+        )
+        pipeline, stats = self.run_pipeline(
+            [make_job("Junior Backend Engineer", "https://a.example/1")],
+            ollama=ollama,
+        )
+        self.assertEqual(stats.errors, [])
+        self.assertEqual(ollama.extract_calls, 1)
+        self.assertEqual(ollama.last_profile["skills"], ["rust", "linux"])
+        self.assertEqual(ollama.last_profile["target_roles"], ["systems engineer"])
+        self.assertEqual(ollama.last_profile["years_experience"], 3)
+        self.assertEqual(ollama.last_profile["seniority"], "mid")
+
+        # A second run reuses the cached profile; no extra model call.
+        pipeline.fetcher = lambda feed: ([], None)
+        pipeline.run()
+        self.assertEqual(ollama.extract_calls, 1)
+
+    def test_merge_mode_combines_resume_and_env(self):
+        self.settings.resume_text = "Jane Doe\nRust systems engineer."
+        self.settings.profile_mode = "merge"
+        ollama = FakeOllama(
+            derived={
+                "skills": ["rust"],
+                "target_roles": ["systems engineer"],
+                "years_experience": 3,
+                "seniority": "mid",
+                "locations": [],
+            }
+        )
+        pipeline, _ = self.run_pipeline(
+            [make_job("Junior Backend Engineer", "https://a.example/1")],
+            ollama=ollama,
+        )
+        self.assertIn("rust", ollama.last_profile["skills"])
+        self.assertIn("python", ollama.last_profile["skills"])
+        self.assertIn("systems engineer", ollama.last_profile["target_roles"])
+        self.assertIn("software engineer", ollama.last_profile["target_roles"])
+
+    def test_profile_extraction_failure_falls_back_to_env(self):
+        self.settings.resume_text = "Jane Doe\nRust engineer."
+        self.settings.profile_mode = "resume"
+        ollama = FakeOllama(fail=True)
+        pipeline, stats = self.run_pipeline(
+            [make_job("Junior Backend Engineer", "https://a.example/1")],
+            ollama=ollama,
+        )
+        self.assertTrue(any("profile extraction" in e for e in stats.errors))
+        # Scoring also fails because FakeOllama.fail=True, but the profile
+        # fallback itself must not crash the run.
+        self.assertIsNotNone(pipeline.profile)
+        self.assertEqual(pipeline.profile["skills"], self.settings.user_skills)
 
 
 if __name__ == "__main__":

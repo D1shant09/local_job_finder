@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 
@@ -15,6 +16,18 @@ from .ollama_client import OllamaClient, OllamaError
 from .sources import Feed, SourceError, fetch_feed
 
 log = logging.getLogger("jobfinder.pipeline")
+
+
+def _unique(items: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        text = str(item).strip()
+        key = text.casefold()
+        if text and key not in seen:
+            seen.add(key)
+            out.append(text)
+    return out
 
 
 class Pipeline:
@@ -35,6 +48,61 @@ class Pipeline:
         self.notion = notion
         self.session = session or requests.Session()
         self.fetcher = fetcher or self._default_fetch
+        self.profile = settings.profile()
+
+    # ------------------------------------------------------------------
+    def _refresh_profile(self, stats: RunStats) -> None:
+        """Derive skills/target roles from the resume once, then cache by hash."""
+        if self.settings.profile_mode == "env":
+            self.profile = self.settings.profile()
+            return
+        resume = self.settings.resume_text.strip()
+        if not resume or self.ollama is None:
+            self.profile = self.settings.profile()
+            return
+
+        cache_key = hashlib.sha256(
+            f"{self.settings.profile_mode}\n{resume}".encode("utf-8")
+        ).hexdigest()
+        derived = self.db.get_profile_cache(cache_key)
+        if derived is None:
+            try:
+                derived = self.ollama.extract_profile(resume)
+            except OllamaError as exc:
+                stats.errors.append(f"profile extraction: {exc}")
+                log.warning("resume profile extraction failed: %s", exc)
+                self.profile = self.settings.profile()
+                return
+            self.db.set_profile_cache(cache_key, derived)
+            log.info("derived candidate profile from resume and cached it")
+
+        self.profile = self._compose_profile(derived)
+        log.info(
+            "profile mode=%s skills=%s roles=%s",
+            self.settings.profile_mode,
+            ", ".join(map(str, self.profile.get("skills", []))) or "(none)",
+            ", ".join(map(str, self.profile.get("target_roles", []))) or "(none)",
+        )
+
+    def _compose_profile(self, derived: dict) -> dict:
+        base = self.settings.profile()
+        derived_skills = [s for s in derived.get("skills", []) if str(s).strip()]
+        derived_roles = [s for s in derived.get("target_roles", []) if str(s).strip()]
+        if self.settings.profile_mode == "merge":
+            skills = _unique(derived_skills + list(base["skills"]))
+            roles = _unique(derived_roles + list(base["target_roles"]))
+        else:  # resume: prefer what the model read from the resume
+            skills = derived_skills or list(base["skills"])
+            roles = derived_roles or list(base["target_roles"])
+
+        profile = self.settings.profile(
+            skills=skills,
+            target_roles=roles,
+            years_experience=derived.get("years_experience"),
+        )
+        profile["seniority"] = derived.get("seniority") or "unknown"
+        profile["derived_locations"] = derived.get("locations", [])
+        return profile
 
     # ------------------------------------------------------------------
     def _default_fetch(self, feed: Feed):
@@ -70,7 +138,7 @@ class Pipeline:
             stats.ai_unavailable += 1
             return
         try:
-            ai = self.ollama.score_job(job, self.settings.profile())
+            ai = self.ollama.score_job(job, self.profile)
         except OllamaError as exc:
             db_id = job.id or job_id
             self.db.set_status(db_id, "ai_failed", str(exc))
@@ -179,6 +247,7 @@ class Pipeline:
         run_id = self.db.start_run()
         status = "ok"
         try:
+            self._refresh_profile(stats)
             self._recover(stats)
             self._retry_scoring(stats, limit=25)
             jobs = self._fetch_all(stats)
@@ -204,6 +273,7 @@ class Pipeline:
         run_id = self.db.start_run()
         status = "ok"
         try:
+            self._refresh_profile(stats)
             self._recover(stats)
             self._retry_scoring(stats, limit=limit)
         except Exception as exc:

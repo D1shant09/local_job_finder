@@ -21,3 +21,10 @@ env/
 *.sqlite3
 logs/
 *.log
+
+# Personal resume files
+resume.pdf
+resume.txt
+resume.md
+resume.docx
+!resume.example.txt

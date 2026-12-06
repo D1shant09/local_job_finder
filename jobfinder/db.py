@@ -64,6 +64,12 @@ CREATE TABLE IF NOT EXISTS runs (
     ai_unavailable INTEGER NOT NULL DEFAULT 0,
     error          TEXT
 );
+
+CREATE TABLE IF NOT EXISTS profile_cache (
+    cache_key  TEXT PRIMARY KEY,
+    payload    TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -397,3 +403,31 @@ class Database:
             return self.conn.execute(
                 "SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
+
+    # ------------------------------------------------------------------
+    # Derived candidate profile cache
+    # ------------------------------------------------------------------
+    def get_profile_cache(self, cache_key: str) -> dict | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT payload FROM profile_cache WHERE cache_key = ?", (cache_key,)
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row["payload"])
+        except json.JSONDecodeError:
+            return None
+
+    def set_profile_cache(self, cache_key: str, payload: dict) -> None:
+        with self._write() as conn:
+            conn.execute(
+                """
+                INSERT INTO profile_cache (cache_key, payload, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    payload = excluded.payload,
+                    created_at = excluded.created_at
+                """,
+                (cache_key, json.dumps(payload), _iso(utcnow())),
+            )

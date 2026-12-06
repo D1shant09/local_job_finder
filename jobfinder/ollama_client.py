@@ -26,7 +26,21 @@ Schema:
   "job_type": "<Full-time|Part-time|Contract|Internship|Freelance|Temporary|Unknown>",
   "experience": "<required experience, e.g. '0-2 years' or 'Not stated'>"
 }
-Use only evidence in the job text. Never invent skills or requirements."""
+Use the resume excerpt and stated skills when provided. Use only evidence in
+the job text and resume. Never invent skills, employers or requirements."""
+
+PROFILE_SYSTEM_PROMPT = """You extract a candidate profile from a resume.
+Return exactly ONE JSON object and nothing else. No markdown, no code fences.
+Schema:
+{
+  "skills": ["short skill names, most relevant first"],
+  "target_roles": ["2-6 realistic job titles this candidate should apply for"],
+  "years_experience": <number or null>,
+  "seniority": "<intern|junior|mid|senior|lead|unknown>",
+  "locations": ["preferred/current locations, or Remote"]
+}
+Use ONLY evidence from the resume. Do not invent skills, titles or experience.
+Keep skills atomic (e.g. "python", "sql", "react"), not sentences."""
 
 
 class OllamaError(RuntimeError):
@@ -127,9 +141,12 @@ def _coerce_list(value: Any, limit: int = 25) -> list[str]:
     else:
         parts = [value]
     out: list[str] = []
+    seen: set[str] = set()
     for part in parts:
         text = str(part).strip()
-        if text and text not in out:
+        key = text.casefold()
+        if text and key not in seen:
+            seen.add(key)
             out.append(truncate(text, 80))
     return out[:limit]
 
@@ -148,6 +165,29 @@ def normalize_ai_result(data: dict[str, Any]) -> AIResult:
         experience=truncate(experience, 100),
         raw=data,
     )
+
+
+def normalize_profile(data: dict[str, Any]) -> dict[str, Any]:
+    """Normalize the model's resume-derived candidate profile."""
+    years: int | None = None
+    raw_years = data.get("years_experience", data.get("experience_years"))
+    if raw_years is not None:
+        match = re.search(r"\d+", str(raw_years))
+        if match:
+            years = max(0, min(60, int(match.group(0))))
+    seniority = truncate(
+        str(data.get("seniority") or data.get("level") or "unknown").strip().lower(),
+        30,
+    )
+    return {
+        "skills": _coerce_list(data.get("skills"), limit=50),
+        "target_roles": _coerce_list(
+            data.get("target_roles", data.get("roles")), limit=25
+        ),
+        "years_experience": years,
+        "seniority": seniority or "unknown",
+        "locations": _coerce_list(data.get("locations"), limit=20),
+    }
 
 
 class OllamaClient:
@@ -214,14 +254,62 @@ class OllamaClient:
                 time.sleep(1.5 * (attempt + 1))
         raise OllamaError(f"Ollama request failed after retries: {last_error}")
 
+    @staticmethod
+    def _response_content(data: dict[str, Any]) -> str:
+        return (
+            (data.get("message") or {}).get("content")
+            or data.get("response")
+            or ""
+        )
+
+    def extract_profile(self, resume_text: str) -> dict[str, Any]:
+        """Ask the model to derive skills and target roles from a resume."""
+        if not (resume_text or "").strip():
+            raise OllamaError("cannot extract a profile from an empty resume")
+        prompt = (
+            f"RESUME:\n{truncate(resume_text, 8000)}\n\n"
+            "Extract the candidate's skills and the job titles that best fit "
+            "this resume. Return the JSON object."
+        )
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": PROFILE_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0, "top_p": 0.9, "seed": 42, "num_predict": 700},
+        }
+        data = self._request_json(payload)
+        content = self._response_content(data)
+        try:
+            parsed = extract_json_object(content)
+        except ValueError as exc:
+            raise OllamaError(
+                f"could not parse profile JSON from model response: {exc}; "
+                f"preview={truncate(str(content), 300)!r}"
+            ) from exc
+        return normalize_profile(parsed)
+
     def score_job(self, job: Job, profile: dict[str, Any]) -> AIResult:
         prompt = (
             "CANDIDATE PROFILE\n"
             f"Skills: {', '.join(map(str, profile.get('skills', []))) or 'not provided'}\n"
             f"Target roles: {', '.join(map(str, profile.get('target_roles', []))) or 'any'}\n"
             f"Preferred locations: {', '.join(map(str, profile.get('allowed_locations', []))) or 'any'}\n"
-            f"Maximum experience expected by candidate: {profile.get('max_years_experience', 2)} years\n\n"
-            "JOB\n"
+            f"Candidate years of experience: {profile.get('years_experience') if profile.get('years_experience') is not None else 'unknown'}\n"
+            f"Seniority: {profile.get('seniority') or 'unknown'}\n"
+            f"Experience ceiling used by filters: {profile.get('max_years_experience', 2)} years\n"
+        )
+        resume = str(profile.get("resume") or "").strip()
+        if resume:
+            prompt += (
+                "\nRESUME EXCERPT (use for fit assessment only):\n"
+                f"{truncate(resume, 6000)}\n"
+            )
+        prompt += (
+            "\nJOB\n"
             f"Title: {truncate(job.title, 300)}\n"
             f"Company: {truncate(job.company, 200) or 'unknown'}\n"
             f"Location: {truncate(job.location, 200) or 'unknown'}\n"
@@ -241,11 +329,7 @@ class OllamaClient:
             "options": {"temperature": 0, "top_p": 0.9, "seed": 42, "num_predict": 600},
         }
         data = self._request_json(payload)
-        content = (
-            (data.get("message") or {}).get("content")
-            or data.get("response")
-            or ""
-        )
+        content = self._response_content(data)
         try:
             parsed = extract_json_object(content)
         except ValueError as exc:

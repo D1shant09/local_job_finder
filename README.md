@@ -13,6 +13,8 @@ RSS feeds ──► SQLite dedupe ──► eligibility rules ──► Ollama J
 - **RSS/Atom ingestion** with per-feed error isolation and download size limits
 - **Deterministic eligibility rules** for seniority, experience, location, age
   and blocked companies — every rejection has a reason
+- **Resume-derived profile** — the local model reads your resume and derives the
+  skills and target roles used for matching, cached until the resume changes
 - **Local AI scoring** through Ollama with a strict JSON schema and robust
   parsing (code fences, prose, 0–1 score scales)
 - **Notion sync** using the current data-source API, with schema-driven payloads
@@ -77,6 +79,48 @@ OLLAMA_MODEL=qwen2.5:7b
 `NOTION_DATABASE_ID` accepts either a database ID or a data-source ID; both are
 resolved automatically.
 
+### Resume (optional but recommended)
+
+Drop your resume in the project root using one of these names:
+
+```
+resume.pdf    resume.txt    resume.md    resume.docx
+```
+
+The app auto-detects the first one it finds. To use a different path:
+
+```dotenv
+RESUME_PATH=/path/to/your/resume.pdf
+```
+
+`resume.example.txt` is a starter template. Run `python -m jobfinder check` to
+confirm the file was parsed and see how many characters were extracted. Resume
+text is sent only to your local Ollama model; personal resume files are excluded
+by `.gitignore`.
+
+#### Skills and roles from the resume
+
+By default (`PROFILE_MODE=resume`) the app asks your local model to read the
+resume and derive the skills and target roles used for matching. The result is
+cached in SQLite, keyed by a hash of the resume text, so the model runs once
+until the file changes.
+
+```bash
+# See exactly what the model derives from your resume
+python -m jobfinder profile
+```
+
+`PROFILE_MODE` controls how the derived profile is used:
+
+| Value | Behaviour |
+| --- | --- |
+| `resume` | Use skills/roles read from the resume (falls back to `.env` if extraction fails) |
+| `merge` | Combine resume-derived skills/roles with `USER_SKILLS`/`TARGET_ROLES` |
+| `env` | Ignore the resume and use `USER_SKILLS`/`TARGET_ROLES` only |
+
+If no resume is configured, or the model is unavailable, the app silently falls
+back to the `.env` lists and keeps running.
+
 ### Notion setup
 
 1. Create an internal integration in Notion and copy its token.
@@ -116,6 +160,7 @@ make check      # validate everything
 make dry-run    # score without syncing
 make run        # one full cycle
 make schedule   # foreground scheduler
+make profile    # derive skills/roles from your resume
 make test       # run the test suite
 ```
 
@@ -131,6 +176,7 @@ make test       # run the test suite
 | `schema` | Print the resolved Notion property names and types |
 | `discover` | List Notion data sources visible to the token |
 | `smoke-ollama` | Health-check Ollama and run one real scoring call |
+| `profile` | Derive skills and target roles from the configured resume |
 | `smoke-notion` | Create and archive a live Notion test row |
 | `init-db` | Create or migrate the SQLite database |
 | `feeds` | Check feed reachability |
@@ -148,6 +194,8 @@ All settings can be provided through `.env` or process environment variables.
 | `OLLAMA_TIMEOUT` | `180` | Per-request timeout in seconds |
 | `DB_PATH` | `jobfinder.db` | SQLite database path |
 | `FEEDS_FILE` | `config/feeds.json` | Feed definitions |
+| `RESUME_PATH` | auto-detect | Resume file (PDF, TXT, MD or DOCX); auto-detects `resume.pdf`, `resume.txt`, `resume.md`, `resume.docx` |
+| `PROFILE_MODE` | `resume` | `resume`, `merge` or `env` — how skills/target roles are chosen |
 | `MAX_JOBS_PER_RUN` | `200` | Total jobs processed per run, shared across feeds |
 | `MAX_AGE_DAYS` | `30` | Reject jobs older than this |
 | `MAX_YEARS_EXPERIENCE` | `2` | Reject roles requiring more experience |
@@ -166,6 +214,20 @@ All settings can be provided through `.env` or process environment variables.
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 
 ## How it works
+
+### Candidate profile
+
+On each run the pipeline builds the candidate profile used for scoring. In the
+default `resume` mode, it hashes the extracted resume text and looks for a
+cached profile in SQLite. On a cache miss it sends the resume to the local
+Ollama model with a strict JSON schema and asks for skills, target roles, years
+of experience, seniority and preferred locations. The result is normalized and
+cached, so subsequent runs make no extra model call until the resume changes.
+
+`PROFILE_MODE=merge` unions the resume result with `USER_SKILLS` and
+`TARGET_ROLES`; `PROFILE_MODE=env` skips the model entirely. If extraction
+fails, the run logs the error, falls back to the configured lists and continues
+— a bad resume never blocks job discovery.
 
 ### Duplicate handling
 
@@ -196,9 +258,13 @@ least `MIN_MATCH_SCORE`. Rejections store a human-readable reason.
 ### Ollama
 
 The client calls `/api/chat` with `format: "json"`, `temperature: 0`, a fixed
-seed and an explicit JSON schema. Parsing tolerates code fences and prose around
-the object, handles braces inside strings, clamps scores, and normalizes 0–1
-scores to 0–100.
+seed and an explicit JSON schema. When a resume is configured, up to 6,000
+characters of extracted text are included in the scoring prompt, and the
+resume-derived skills and target roles replace (or merge with) the `.env` lists
+according to `PROFILE_MODE`. This lets the model judge fit against real
+experience rather than hand-maintained keywords. Parsing tolerates code fences
+and prose around the object, handles braces inside strings, clamps scores, and
+normalizes 0–1 scores to 0–100.
 
 Connection errors are retried. Jobs that cannot be scored are parked as
 `ai_failed` and picked up automatically on the next run instead of stopping the
@@ -255,13 +321,15 @@ python -m unittest discover -s tests -t . -v
 
 The suite covers URL and fingerprint normalization, dedupe, eligibility edge
 cases, SQLite lifecycle and backoff, Notion payload types, Ollama JSON
-extraction and retries, feed parsing, pipeline orchestration/recovery, config
-validation and scheduler timezone math.
+extraction and retries, resume extraction (PDF/TXT/MD/DOCX), resume-derived
+profile caching and fallback, feed parsing, pipeline orchestration/recovery,
+config validation and scheduler timezone math.
 
 Optional live checks against your own services:
 
 ```bash
 python -m jobfinder smoke-ollama   # real model call
+python -m jobfinder profile        # what the model reads from your resume
 python -m jobfinder smoke-notion   # creates and archives a test row
 ```
 
@@ -281,6 +349,7 @@ JobFinder/
 │   ├── notion_sync.py
 │   ├── ollama_client.py
 │   ├── pipeline.py
+│   ├── resume.py
 │   ├── scheduler.py
 │   └── sources.py
 ├── tests/
@@ -288,7 +357,8 @@ JobFinder/
 ├── .gitignore
 ├── Makefile
 ├── README.md
-└── requirements.txt
+├── requirements.txt
+└── resume.example.txt
 ```
 
 ## Troubleshooting
@@ -305,6 +375,9 @@ JobFinder/
 
 - Never commit `.env`. It is excluded by `.gitignore`; keep it readable only by
   your user (`chmod 600 .env`).
+- Resume files are excluded by `.gitignore`. Resume text is sent only to your
+  local Ollama endpoint; raw resume content is never written to Notion — only
+  the AI summary, matched skills and score.
 - Use a Notion integration token with access only to the required database.
 - Rotate the token if it is ever exposed.
 - Logs mask the token, SQL queries are parameterized, feed downloads are size

@@ -84,6 +84,17 @@ def cmd_check(args: argparse.Namespace, settings: Settings) -> int:
         ok = False
         print(f"  ✗ {type(exc).__name__}: {exc}")
 
+    print("\n== Resume ==")
+    if settings.resume_error:
+        ok = False
+        print(f"  ✗ {settings.resume_error}")
+    elif settings.resume_path:
+        print(f"  ✓ {settings.resume_path} ({len(settings.resume_text)} chars extracted)")
+        print(f"    profile mode: {settings.profile_mode}")
+    else:
+        print("  - no resume found (optional); add resume.pdf or resume.txt to the project root")
+        print(f"    profile mode: {settings.profile_mode} (falls back to USER_SKILLS/TARGET_ROLES)")
+
     print("\n== Ollama ==")
     health = OllamaClient(settings.ollama_url, settings.ollama_model).health()
     if health.get("ok") and health.get("model_present"):
@@ -272,6 +283,33 @@ def cmd_smoke_ollama(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def cmd_profile(args: argparse.Namespace, settings: Settings) -> int:
+    if not settings.resume_text.strip():
+        print(
+            "No resume configured. Add resume.pdf / resume.txt / resume.md / "
+            "resume.docx to the project root, or set RESUME_PATH.",
+            file=sys.stderr,
+        )
+        return 2
+    client = OllamaClient(settings.ollama_url, settings.ollama_model, settings.ollama_timeout)
+    try:
+        derived = client.extract_profile(settings.resume_text)
+    except OllamaError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+
+    effective = settings.profile(
+        skills=derived.get("skills") or settings.user_skills,
+        target_roles=derived.get("target_roles") or settings.target_roles,
+        years_experience=derived.get("years_experience"),
+    )
+    effective["seniority"] = derived.get("seniority")
+    # Do not echo the resume itself back to the terminal.
+    effective.pop("resume", None)
+    print(json.dumps({"derived": derived, "effective": effective}, indent=2))
+    return 0
+
+
 def cmd_init_db(args: argparse.Namespace, settings: Settings) -> int:
     db = Database(settings.db_path)
     print(f"initialized {settings.db_path} (counts={db.counts()})")
@@ -330,6 +368,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("smoke-ollama", help="run one live Ollama scoring call")
     p.set_defaults(func=cmd_smoke_ollama)
+
+    p = sub.add_parser("profile", help="derive skills and target roles from the resume")
+    p.set_defaults(func=cmd_profile)
 
     p = sub.add_parser("init-db", help="create/migrate the SQLite database")
     p.set_defaults(func=cmd_init_db)

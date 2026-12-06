@@ -157,6 +157,25 @@ class OllamaClientTests(unittest.TestCase):
         self.assertEqual(result.score, 55)
         self.assertFalse(result.eligible)
 
+    def test_prompt_includes_resume_excerpt(self):
+        content = '{"score": 70, "eligible": true, "summary": "ok"}'
+        session = FakeSession([FakeResponse(200, {"message": {"content": content}})])
+        client = OllamaClient("http://localhost:11434", "m", session=session)
+        client.score_job(
+            type("J", (), {"title": "T", "company": "C", "location": "R",
+                           "posted_at": None, "job_type": "", "description": "d"})(),
+            {
+                "skills": [],
+                "target_roles": [],
+                "allowed_locations": [],
+                "max_years_experience": 2,
+                "resume": "Jane Doe\nPython backend engineer",
+            },
+        )
+        prompt = session.calls[0][2]["messages"][1]["content"]
+        self.assertIn("RESUME EXCERPT", prompt)
+        self.assertIn("Jane Doe", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

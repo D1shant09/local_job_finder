@@ -1,6 +1,6 @@
 PY := ./venv/bin/python
 
-.PHONY: test check run dry-run schedule retry init-db smoke feeds
+.PHONY: test check run dry-run schedule retry init-db smoke profile feeds
 
 test:
 	$(PY) -m unittest discover -s tests -t . -v
@@ -25,6 +25,9 @@ init-db:
 
 feeds:
 	$(PY) -m jobfinder feeds
+
+profile:
+	$(PY) -m jobfinder profile
 
 smoke:
 	$(PY) -m jobfinder smoke-ollama
