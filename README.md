@@ -45,7 +45,7 @@ RSS feeds ──► SQLite dedupe ──► eligibility rules ──► Ollama J
 ## Installation
 
 ```bash
-git clone <your-repo-url> JobFinder
+git clone https://github.com/D1shant09/local_job_finder.git
 cd JobFinder
 python3 -m venv venv
 source venv/bin/activate
