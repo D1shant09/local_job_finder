@@ -137,6 +137,7 @@ class Settings:
     allowed_locations: list[str] = field(
         default_factory=lambda: list(DEFAULT_ALLOWED_LOCATIONS)
     )
+    strict_location: bool = False
     blocked_companies: list[str] = field(default_factory=list)
     title_blocklist: list[str] = field(
         default_factory=lambda: list(DEFAULT_TITLE_BLOCKLIST)
@@ -203,6 +204,7 @@ class Settings:
             dry_run=_get_bool("DRY_RUN", False),
             profile_mode=_get("PROFILE_MODE", "resume").lower(),
             allowed_locations=_get_list("ALLOWED_LOCATIONS", DEFAULT_ALLOWED_LOCATIONS),
+            strict_location=_get_bool("STRICT_LOCATION", False),
             blocked_companies=_get_list("BLOCKED_COMPANIES"),
             title_blocklist=_get_list("TITLE_BLOCKLIST", DEFAULT_TITLE_BLOCKLIST),
             user_skills=_get_list("USER_SKILLS", DEFAULT_USER_SKILLS),
@@ -288,6 +290,7 @@ class Settings:
             "min_match_score": self.min_match_score,
             "max_years_experience": self.max_years_experience,
             "allowed_locations": self.allowed_locations,
+            "strict_location": self.strict_location,
             "resume_path": str(self.resume_path) if self.resume_path else None,
             "resume_chars": len(self.resume_text),
             "profile_mode": self.profile_mode,

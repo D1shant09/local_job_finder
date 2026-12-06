@@ -40,6 +40,31 @@ def _extract_job_type(item: dict, description: str) -> str:
     return match.group(1).title() if match else ""
 
 
+def _extract_pay_range(item: dict) -> tuple[str, float | None, float | None, str]:
+    for entry in item.get("pay_input_ranges") or []:
+        if not isinstance(entry, dict):
+            continue
+        min_cents = entry.get("min_cents")
+        max_cents = entry.get("max_cents")
+        currency = str(entry.get("currency_type") or "").strip().upper()
+        smin = round(float(min_cents) / 100.0, 2) if isinstance(min_cents, (int, float)) else None
+        smax = round(float(max_cents) / 100.0, 2) if isinstance(max_cents, (int, float)) else None
+        if smin is None and smax is None:
+            continue
+        if smin is not None and smax is not None:
+            lo = int(smin) if smin.is_integer() else smin
+            hi = int(smax) if smax.is_integer() else smax
+            text = f"{currency} {lo}-{hi}".strip()
+        elif smin is not None:
+            lo = int(smin) if smin.is_integer() else smin
+            text = f"{currency} {lo}+".strip()
+        else:
+            hi = int(smax) if smax.is_integer() else smax
+            text = f"{currency} up to {hi}".strip()
+        return text, smin, smax, currency
+    return "", None, None, ""
+
+
 class GreenhouseConnector(BaseConnector):
     """Fetch public job postings from Greenhouse Job Board API."""
 
@@ -69,6 +94,7 @@ class GreenhouseConnector(BaseConnector):
         base_url = str(opts.get("base_url") or _DEFAULT_BASE_URL).rstrip("/")
         api_url = f"{base_url}/{board}/jobs"
         include_content = "true" if opts.get("include_content", True) else "false"
+        pay_transparency = "true" if opts.get("pay_transparency", True) else "false"
 
         try:
             data = request_json_with_retry(
@@ -78,7 +104,7 @@ class GreenhouseConnector(BaseConnector):
                 timeout=timeout,
                 max_bytes=max_bytes,
                 headers={"Accept": "application/json"},
-                params={"content": include_content},
+                params={"content": include_content, "pay_transparency": pay_transparency},
                 max_retries=int(opts.get("max_retries", 2)),
                 rate_limit_delay=float(opts.get("rate_limit_delay", 0.0)),
                 sleep_fn=self.sleep_fn,
@@ -128,6 +154,12 @@ class GreenhouseConnector(BaseConnector):
                 for d in (item.get("departments") or [])
                 if isinstance(d, dict) and d.get("name")
             ]
+            offices = [
+                collapse_ws(str(o.get("location") or o.get("name") or ""))
+                for o in (item.get("offices") or [])
+                if isinstance(o, dict) and (o.get("location") or o.get("name"))
+            ]
+            salary_text, salary_min, salary_max, currency = _extract_pay_range(item)
 
             jobs.append(
                 Job(
@@ -138,6 +170,10 @@ class GreenhouseConnector(BaseConnector):
                     source=self.source.name,
                     description=description,
                     job_type=job_type,
+                    salary=salary_text,
+                    salary_min=salary_min,
+                    salary_max=salary_max,
+                    currency=currency,
                     posted_at=posted,
                     external_id=ext_id or canonical_url,
                     fingerprint=fingerprint(title, job_company, location, canonical_url),
@@ -150,6 +186,10 @@ class GreenhouseConnector(BaseConnector):
                         "internal_job_id": item.get("internal_job_id"),
                         "requisition_id": item.get("requisition_id"),
                         "departments": departments,
+                        "offices": offices,
+                        "salary_min": salary_min,
+                        "salary_max": salary_max,
+                        "currency": currency,
                         "updated_at": item.get("updated_at"),
                     },
                 )

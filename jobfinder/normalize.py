@@ -34,6 +34,7 @@ _TRACKING_PARAMS = {
     "_hsmi",
 }
 _TRACKING_PREFIXES = ("utm_", "pk_", "mtm_")
+_DISALLOWED_SCHEMES = ("javascript:", "vbscript:", "data:", "file:", "about:", "blob:")
 
 _EMPLOYMENT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(full[\s-]?time)\b", re.I), "Full-time"),
@@ -48,15 +49,39 @@ _HYBRID_RE = re.compile(r"\bhybrid\b", re.I)
 _REMOTE_MODE_RE = re.compile(
     r"\b(remote|work from home|wfh|distributed|anywhere|telecommute)\b", re.I
 )
+_PAN_INDIA_RE = re.compile(r"\b(?:pan[\s-]?india|anywhere\s+in\s+india)\b", re.I)
 _ONSITE_RE = re.compile(
     r"\b(on[\s-]?site|in[\s-]?office|in[\s-]?person)\b", re.I
 )
 
+_ISO_COUNTRY_MAP = {
+    "IN": "India",
+    "US": "United States",
+    "USA": "United States",
+    "GB": "United Kingdom",
+    "UK": "United Kingdom",
+    "CA": "Canada",
+    "DE": "Germany",
+    "FR": "France",
+    "NL": "Netherlands",
+    "SG": "Singapore",
+    "AU": "Australia",
+    "IE": "Ireland",
+    "ES": "Spain",
+    "PL": "Poland",
+    "BR": "Brazil",
+    "IL": "Israel",
+    "AE": "UAE",
+    "JP": "Japan",
+}
+
 _COUNTRY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"\b(india|bengaluru|bangalore|hyderabad|pune|mumbai|delhi|"
-            r"new delhi|gurgaon|gurugram|noida|chennai|kolkata|ahmedabad|bharat)\b",
+            r"\b(india|pan[\s-]?india|bengaluru|bangalore|hyderabad|pune|mumbai|delhi|"
+            r"new delhi|delhi\s*ncr|ncr|gurgaon|gurugram|noida|chennai|kolkata|"
+            r"ahmedabad|chandigarh|kochi|trivandrum|thiruvananthapuram|jaipur|"
+            r"indore|coimbatore|vadodara|nagpur|surat|bharat)\b|\bIN-[A-Z]{2}-",
             re.I,
         ),
         "India",
@@ -107,17 +132,30 @@ _COUNTRY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(japan|tokyo)\b", re.I), "Japan"),
 )
 
-_ENTRY_LEVEL_RE = re.compile(
-    r"\b(entry[\s-]?level|junior|jr\.?|graduate|new grad|fresher|trainee|apprentice)\b",
+_GRADE_BLIND_RE = re.compile(
+    r"\b(member\s+of\s+technical\s+staff|lead\s+generation|"
+    r"(?:assistant|associate)\s+vice\s+president)\b",
     re.I,
 )
-_INTERN_LEVEL_RE = re.compile(r"\b(intern|internship)\b", re.I)
+_ENTRY_LEVEL_RE = re.compile(
+    r"\b(entry[\s-]?level|junior|jr\.?|graduate(?:\s+engineer\s+trainee|\s+trainee)?|"
+    r"trainee\s+engineer|new grad|fresher|sde[\s-]?(?:1|i)|sdet[\s-]?(?:1|i)|"
+    r"(?:software|backend|frontend|full[\s-]?stack|data)\s+(?:engineer|developer)\s+(?:1|i))\b",
+    re.I,
+)
+_INTERN_LEVEL_RE = re.compile(r"\b(intern|internship|apprentice|trainee)\b", re.I)
 _LEAD_LEVEL_RE = re.compile(
     r"\b(staff|principal|distinguished|fellow|director|vp|vice president|head of|architect|tech lead|team lead)\b",
     re.I,
 )
-_SENIOR_LEVEL_RE = re.compile(r"\b(senior|sr\.?|lead|manager)\b", re.I)
-_MID_LEVEL_RE = re.compile(r"\b(mid[\s-]?level|intermediate)\b", re.I)
+_SENIOR_LEVEL_RE = re.compile(
+    r"\b(senior|sr\.?|lead|manager|sde[\s-]?(?:3|iii)|sdet[\s-]?(?:3|iii))\b", re.I
+)
+_MID_LEVEL_RE = re.compile(
+    r"\b(mid[\s-]?level|intermediate|sde[\s-]?(?:2|ii)|sdet[\s-]?(?:2|ii)|"
+    r"(?:software|backend|frontend|full[\s-]?stack|data|machine\s+learning)\s+(?:engineer|developer)\s+(?:2|ii))\b",
+    re.I,
+)
 
 _YEARS_EXP_PATTERNS = (
     re.compile(r"(\d{1,2})\s*\+?\s*(?:-|–|to)\s*(\d{1,2})\s*\+?\s*years?", re.I),
@@ -180,6 +218,26 @@ _SKILL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("spark", re.compile(r"(?<![a-z0-9])(?:apache\s+)?spark(?![a-z0-9])", re.I)),
     ("airflow", re.compile(r"(?<![a-z0-9])airflow(?![a-z0-9])", re.I)),
     ("elasticsearch", re.compile(r"(?<![a-z0-9])elasticsearch(?![a-z0-9])", re.I)),
+    ("spring boot", re.compile(r"(?<![a-z0-9])spring\s*boot(?![a-z0-9])", re.I)),
+    ("express", re.compile(r"(?<![a-z0-9])express(?:\.?js)?(?![a-z0-9])", re.I)),
+    ("tailwind", re.compile(r"(?<![a-z0-9])tailwind(?:\s*css)?(?![a-z0-9])", re.I)),
+    ("celery", re.compile(r"(?<![a-z0-9])celery(?![a-z0-9])", re.I)),
+    ("sqlalchemy", re.compile(r"(?<![a-z0-9])sqlalchemy(?![a-z0-9])", re.I)),
+    ("pydantic", re.compile(r"(?<![a-z0-9])pydantic(?![a-z0-9])", re.I)),
+    ("rag", re.compile(r"(?<![a-z0-9])rag(?:\s+pipelines?)?(?![a-z0-9])", re.I)),
+    ("hugging face", re.compile(r"(?<![a-z0-9])hugging\s*face(?![a-z0-9])", re.I)),
+    ("langchain", re.compile(r"(?<![a-z0-9])langchain(?![a-z0-9])", re.I)),
+    ("llm", re.compile(r"(?<![a-z0-9])llms?(?![a-z0-9])", re.I)),
+    ("vector databases", re.compile(r"(?<![a-z0-9])vector\s*databases?(?![a-z0-9])", re.I)),
+    ("playwright", re.compile(r"(?<![a-z0-9])playwright(?![a-z0-9])", re.I)),
+    ("selenium", re.compile(r"(?<![a-z0-9])selenium(?![a-z0-9])", re.I)),
+    ("github actions", re.compile(r"(?<![a-z0-9])github\s+actions(?![a-z0-9])", re.I)),
+    ("postman", re.compile(r"(?<![a-z0-9])postman(?![a-z0-9])", re.I)),
+    ("ruby", re.compile(r"(?<![a-z0-9])ruby(?![a-z0-9])", re.I)),
+    ("php", re.compile(r"(?<![a-z0-9])php(?![a-z0-9])", re.I)),
+    ("scala", re.compile(r"(?<![a-z0-9])scala(?![a-z0-9])", re.I)),
+    ("kotlin", re.compile(r"(?<![a-z0-9])kotlin(?![a-z0-9])", re.I)),
+    ("swift", re.compile(r"(?<![a-z0-9])swift(?![a-z0-9])", re.I)),
 )
 
 _SKILL_ALIASES = {
@@ -255,23 +313,44 @@ def truncate(value: str, limit: int) -> str:
     return value[: max(0, limit - 1)].rstrip() + "…"
 
 
-def normalize_url(url: str) -> str:
-    """Canonicalize a URL for deduplication.
+def is_safe_http_url(url: str) -> bool:
+    """Return True only for well-formed http/https URLs without control chars."""
+    text = (url or "").strip()
+    if not text or any(c.isspace() or ord(c) < 32 for c in text):
+        return False
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return False
+    return parts.scheme.lower() in {"http", "https"} and bool(parts.netloc)
 
-    Removes tracking parameters, fragments, default ports and trailing
-    slashes. The original URL is kept separately on the Job for the user.
+
+def normalize_url(url: str) -> str:
+    """Canonicalize an HTTP(S) URL for deduplication.
+
+    Rejects non-HTTP(S) schemes (such as ``javascript:``, ``file:``, ``data:``)
+    by returning ``""``. Removes tracking parameters, fragments, default ports
+    and trailing slashes.
     """
     url = (url or "").strip()
-    if not url:
+    if not url or any(c.isspace() or ord(c) < 32 for c in url):
         return ""
-    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
+    if url.lower().startswith(_DISALLOWED_SCHEMES):
+        return ""
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
+        scheme_prefix = url.split("://", 1)[0].lower()
+        if scheme_prefix not in {"http", "https"}:
+            return ""
+    else:
         url = "https://" + url
     try:
         parts = urlsplit(url)
     except ValueError:
-        return url
+        return ""
 
-    scheme = (parts.scheme or "https").lower()
+    scheme = (parts.scheme or "").lower()
+    if scheme not in {"http", "https"} or not parts.netloc:
+        return ""
     netloc = parts.netloc.lower()
     if netloc.endswith(":80") and scheme == "http":
         netloc = netloc[:-3]
@@ -316,15 +395,28 @@ def content_hash(text: str) -> str:
 
 
 def text_similarity(a: str, b: str) -> float:
-    """Normalized token + sequence similarity in [0.0, 1.0]."""
+    """Normalized token + sequence similarity in [0.0, 1.0].
+
+    For long texts (descriptions), compares distinct meaningful tokens (>3 chars)
+    so short boilerplate words do not inflate similarity across distinct roles.
+    """
     sa = _slug(a)
     sb = _slug(b)
     if not sa or not sb:
         return 0.0
     if sa == sb:
         return 1.0
-    tokens_a = set(sa.split())
-    tokens_b = set(sb.split())
+    raw_a = sa.split()
+    raw_b = sb.split()
+    if len(raw_a) > 8 and len(raw_b) > 8:
+        tokens_a = {w for w in raw_a if len(w) > 3}
+        tokens_b = {w for w in raw_b if len(w) > 3}
+        if not tokens_a or not tokens_b:
+            return 0.0
+        union = tokens_a | tokens_b
+        return len(tokens_a & tokens_b) / len(union)
+    tokens_a = set(raw_a)
+    tokens_b = set(raw_b)
     union = tokens_a | tokens_b
     jaccard = len(tokens_a & tokens_b) / len(union) if union else 0.0
     seq = SequenceMatcher(None, sa[:500], sb[:500]).ratio()
@@ -372,7 +464,9 @@ def parse_date(value: object) -> str | None:
 
 
 def is_remote(location: str) -> bool:
-    return "remote" in (location or "").casefold() or "anywhere" in (location or "").casefold()
+    cleaned = _PAN_INDIA_RE.sub(" ", location or "")
+    low = cleaned.casefold()
+    return "remote" in low or "anywhere" in low
 
 
 def extract_work_mode(
@@ -391,7 +485,8 @@ def extract_work_mode(
         if any(tok in exp for tok in ("onsite", "on-site", "on_site", "office", "person")):
             return "onsite"
 
-    primary = " ".join(filter(None, [location, title]))
+    # Strip "Pan India" / "Anywhere in India" before matching "anywhere" as remote.
+    primary = _PAN_INDIA_RE.sub(" ", " ".join(filter(None, [location, title])))
     if _HYBRID_RE.search(primary):
         return "hybrid"
     if _REMOTE_MODE_RE.search(primary):
@@ -399,7 +494,7 @@ def extract_work_mode(
     if _ONSITE_RE.search(primary):
         return "onsite"
 
-    snippet = (description or "")[:1500]
+    snippet = _PAN_INDIA_RE.sub(" ", (description or "")[:1500])
     if _HYBRID_RE.search(snippet):
         return "hybrid"
     if _REMOTE_MODE_RE.search(snippet):
@@ -456,17 +551,19 @@ def _min_stated_years(text: str) -> int | None:
 
 def extract_experience_level(title: str = "", description: str = "") -> str:
     """Deterministically classify seniority: intern|entry|mid|senior|lead|unknown."""
-    title_text = title or ""
-    if _INTERN_LEVEL_RE.search(title_text):
-        return "intern"
+    title_text = _GRADE_BLIND_RE.sub(" ", title or "")
+    # Order matches freehire: explicit entry/graduate-trainee beats bare trainee/intern;
+    # senior/lead beats entry unless qualified; Indian SDE-1/I vs SDE-2/II vs SDE-3/III respected.
     if _LEAD_LEVEL_RE.search(title_text):
         return "lead"
     if _SENIOR_LEVEL_RE.search(title_text):
         return "senior"
-    if _ENTRY_LEVEL_RE.search(title_text):
-        return "entry"
     if _MID_LEVEL_RE.search(title_text):
         return "mid"
+    if _ENTRY_LEVEL_RE.search(title_text):
+        return "entry"
+    if _INTERN_LEVEL_RE.search(title_text):
+        return "intern"
 
     years = _min_stated_years(f"{title_text}\n{(description or '')[:2000]}")
     if years is not None:
@@ -476,11 +573,11 @@ def extract_experience_level(title: str = "", description: str = "") -> str:
             return "mid"
         return "senior"
 
-    desc_head = (description or "")[:1000]
-    if _INTERN_LEVEL_RE.search(desc_head):
-        return "intern"
+    desc_head = _GRADE_BLIND_RE.sub(" ", (description or "")[:1000])
     if _ENTRY_LEVEL_RE.search(desc_head):
         return "entry"
+    if _INTERN_LEVEL_RE.search(desc_head):
+        return "intern"
     return "unknown"
 
 
@@ -605,16 +702,18 @@ def normalize_job(job: Job) -> Job:
         job.source_type or str(raw.get("source_type") or "")
     ).strip().lower()
 
-    original = (job.original_url or str(raw.get("original_url") or "") or job.url).strip()
-    canonical = normalize_url(job.url or original)
-    job.original_url = original or canonical
-    job.url = canonical or original
-    job.application_url = (
+    raw_original = (job.original_url or str(raw.get("original_url") or "") or job.url).strip()
+    canonical = normalize_url(job.url or raw_original)
+    original = raw_original if is_safe_http_url(raw_original) else canonical
+    raw_apply = (
         job.application_url
         or str(raw.get("application_url") or "")
-        or job.original_url
-        or job.url
+        or original
+        or canonical
     ).strip()
+    job.original_url = original or canonical
+    job.url = canonical or original
+    job.application_url = raw_apply if is_safe_http_url(raw_apply) else job.url
 
     posted = parse_date(job.posted_date or job.posted_at)
     job.posted_date = posted
@@ -631,6 +730,16 @@ def normalize_job(job: Job) -> Job:
     )
     if not job.country:
         job.country = extract_country(job.location, job.work_mode)
+    if not job.country:
+        addr_cc = str(raw.get("address_country") or "").strip().upper()
+        if addr_cc in _ISO_COUNTRY_MAP:
+            job.country = _ISO_COUNTRY_MAP[addr_cc]
+    if not job.country:
+        for office_loc in raw.get("offices") or []:
+            inferred = extract_country(str(office_loc), "")
+            if inferred and inferred != "Global":
+                job.country = inferred
+                break
 
     emp = normalize_employment_type(
         job.employment_type or job.job_type,

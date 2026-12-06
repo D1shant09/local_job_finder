@@ -40,17 +40,31 @@ def _extract_compensation(comp: dict | None) -> tuple[str, float | None, float |
     smin: float | None = None
     smax: float | None = None
     currency = ""
-    for component in comp.get("summaryComponents") or []:
-        if not isinstance(component, dict):
-            continue
-        c_min = component.get("minValue")
-        c_max = component.get("maxValue")
-        if isinstance(c_min, (int, float)):
-            smin = float(c_min) if smin is None else min(smin, float(c_min))
-        if isinstance(c_max, (int, float)):
-            smax = float(c_max) if smax is None else max(smax, float(c_max))
-        if not currency and component.get("currencyCode"):
-            currency = str(component["currencyCode"]).strip().upper()
+
+    def _consume(components: list) -> None:
+        nonlocal smin, smax, currency
+        for component in components:
+            if not isinstance(component, dict):
+                continue
+            ctype = str(component.get("compensationType") or "").strip().lower()
+            if ctype and ctype != "salary":
+                continue
+            c_min = component.get("minValue")
+            c_max = component.get("maxValue")
+            if isinstance(c_min, (int, float)):
+                smin = float(c_min) if smin is None else min(smin, float(c_min))
+            if isinstance(c_max, (int, float)):
+                smax = float(c_max) if smax is None else max(smax, float(c_max))
+            if not currency and component.get("currencyCode"):
+                currency = str(component["currencyCode"]).strip().upper()
+
+    _consume(comp.get("summaryComponents") or [])
+    if smin is None and smax is None:
+        for tier in comp.get("compensationTiers") or []:
+            if isinstance(tier, dict):
+                _consume(tier.get("components") or [])
+                if smin is not None or smax is not None:
+                    break
     return summary, smin, smax, currency
 
 
@@ -135,8 +149,16 @@ class AshbyConnector(BaseConnector):
             location = collapse_ws(str(item.get("location") or ""))
             is_remote = bool(item.get("isRemote"))
             workplace = collapse_ws(str(item.get("workplaceType") or "")).lower()
-            if (is_remote or workplace == "remote") and "remote" not in location.casefold():
+            # Ashby sets isRemote=True on hybrid roles too; only tag Remote when not Hybrid/OnSite.
+            if (workplace == "remote" or (not workplace and is_remote)) and "remote" not in location.casefold():
                 location = f"{location} (Remote)" if location else "Remote"
+
+            address_country = ""
+            addr = item.get("address")
+            if isinstance(addr, dict):
+                postal = addr.get("postalAddress")
+                if isinstance(postal, dict):
+                    address_country = collapse_ws(str(postal.get("addressCountry") or ""))
 
             raw_emp = collapse_ws(str(item.get("employmentType") or ""))
             job_type = _EMPLOYMENT_TYPE_MAP.get(raw_emp.lower(), raw_emp)
@@ -174,6 +196,7 @@ class AshbyConnector(BaseConnector):
                         "external_id": ext_id,
                         "work_mode": workplace or ("remote" if is_remote else ""),
                         "is_remote": is_remote,
+                        "address_country": address_country,
                         "department": item.get("department"),
                         "team": item.get("team"),
                         "salary_min": salary_min,

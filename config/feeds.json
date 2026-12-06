@@ -6,9 +6,19 @@
       "enabled": true
     },
     {
+      "name": "We Work Remotely — Back-End",
+      "url": "https://weworkremotely.com/categories/remote-back-end-programming-jobs.rss",
+      "enabled": true
+    },
+    {
+      "name": "We Work Remotely — Full-Stack",
+      "url": "https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss",
+      "enabled": true
+    },
+    {
       "name": "We Work Remotely — All",
       "url": "https://weworkremotely.com/remote-jobs.rss",
-      "enabled": true
+      "enabled": false
     },
     {
       "name": "Remotive",

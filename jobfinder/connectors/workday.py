@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, timedelta
+from pathlib import PurePosixPath
 from urllib.parse import urlparse
 
 import requests
@@ -20,6 +21,20 @@ from .base import (
 )
 
 _DAYS_AGO_RE = re.compile(r"posted\s+(\d+)\+?\s+days?\s+ago", re.I)
+
+
+def _safe_external_path(path: str) -> str:
+    """Accept only clean relative Workday posting paths (no traversal/scheme/query)."""
+    cleaned = (path or "").strip()
+    if not cleaned or not cleaned.startswith("/"):
+        return ""
+    if any(tok in cleaned for tok in ("\\", "@", "://", "?", "#")) or any(
+        c.isspace() or ord(c) < 32 for c in cleaned
+    ):
+        return ""
+    if ".." in PurePosixPath(cleaned).parts:
+        return ""
+    return cleaned
 
 
 def _parse_workday_posted_on(value: str | None, today: date | None = None) -> str | None:
@@ -178,13 +193,14 @@ class WorkdayConnector(BaseConnector):
 
         for item in postings:
             title = collapse_ws(str(item.get("title") or ""))
-            ext_path = str(item.get("externalPath") or "").strip()
+            ext_path = _safe_external_path(str(item.get("externalPath") or ""))
             default_url = (
                 f"https://{host}/{locale}/{site}{ext_path}"
                 if ext_path
                 else ""
             )
-            original_url = str(item.get("externalUrl") or default_url).strip()
+            raw_ext_url = str(item.get("externalUrl") or "").strip()
+            original_url = raw_ext_url if normalize_url(raw_ext_url) else default_url
 
             detail_info: dict = {}
             if fetch_details and ext_path and detail_count < max_detail_fetches:
@@ -214,9 +230,9 @@ class WorkdayConnector(BaseConnector):
                     # Detail failure must not drop the listing itself.
                     detail_info = {}
 
-            original_url = str(
-                detail_info.get("externalUrl") or original_url
-            ).strip()
+            detail_ext_url = str(detail_info.get("externalUrl") or "").strip()
+            if detail_ext_url and normalize_url(detail_ext_url):
+                original_url = detail_ext_url
             canonical_url = normalize_url(original_url)
             if not title or not canonical_url:
                 continue

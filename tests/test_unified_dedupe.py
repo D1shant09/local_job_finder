@@ -79,6 +79,23 @@ class UnifiedNormalizationTests(unittest.TestCase):
         lpa_min, lpa_max, lpa_cur, _ = extract_salary("CTC: 8-12 LPA")
         self.assertEqual((lpa_min, lpa_max, lpa_cur), (800000.0, 1200000.0, "INR"))
 
+        # Freehire-derived precision rules: Pan India is not remote, Indian SDE ladder, grade-blind MTS
+        self.assertEqual(extract_work_mode("Anywhere in India"), "unknown")
+        self.assertEqual(extract_country("Anywhere in India"), "India")
+        self.assertEqual(extract_country("IN-KA-Bangalore"), "India")
+        self.assertEqual(extract_experience_level("SDE-1 Backend", ""), "entry")
+        self.assertEqual(extract_experience_level("Software Engineer II", ""), "mid")
+        self.assertEqual(extract_experience_level("Graduate Engineer Trainee", ""), "entry")
+        self.assertEqual(
+            extract_experience_level("Member of Technical Staff - New Grad", ""),
+            "entry",
+        )
+        ai_skills = extract_skills(
+            "AI Backend Engineer",
+            "Build RAG pipelines with LangChain, Hugging Face, Spring Boot, and Vector Databases.",
+        )
+        self.assertTrue({"rag", "langchain", "hugging face", "spring boot", "vector databases"}.issubset(set(ai_skills)))
+
 
 class DedupeAndMigrationTests(unittest.TestCase):
     def setUp(self):

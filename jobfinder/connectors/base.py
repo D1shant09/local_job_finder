@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import html
+import ipaddress
 import json
 import random
+import socket
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 import requests
 
@@ -18,7 +20,67 @@ from ..normalize import strip_html, truncate
 
 _USER_AGENT = "AIJobFinder/1.0 (+https://localhost; QA)"
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+_MAX_REDIRECTS = 5
 _DEFAULT_MAX_RETRY_AFTER = 30.0
+_BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal")
+
+
+def _is_public_ip(ip: ipaddress._BaseAddress) -> bool:
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def validate_public_http_url(url: str, *, resolve_dns: bool = True) -> str:
+    """Validate that ``url`` targets a public HTTP(S) host (SSRF guard)."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("empty URL")
+    parts = urlsplit(cleaned)
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"unsupported URL scheme {parts.scheme!r}")
+    hostname = (parts.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise ValueError(f"URL missing hostname: {cleaned!r}")
+    if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(
+        _BLOCKED_HOST_SUFFIXES
+    ):
+        raise ValueError(f"blocked internal hostname {hostname!r}")
+
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if not _is_public_ip(ip):
+            raise ValueError(f"blocked non-public IP address {hostname!r}")
+        return cleaned
+
+    if resolve_dns:
+        port = parts.port or (443 if scheme == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise requests.ConnectionError(
+                f"DNS resolution failed for {hostname!r}: {exc}"
+            ) from exc
+        for info in infos:
+            addr_raw = info[4][0].split("%", 1)[0]
+            resolved = ipaddress.ip_address(addr_raw)
+            if not _is_public_ip(resolved):
+                raise ValueError(
+                    f"blocked non-public resolved IP {addr_raw!r} for {hostname!r}"
+                )
+    return cleaned
 
 
 @dataclass
@@ -120,46 +182,78 @@ def request_bytes_with_retry(
     if rate_limit_delay > 0:
         sleep_fn(rate_limit_delay)
 
+    resolve_dns = isinstance(session, requests.Session)
+    validate_public_http_url(url, resolve_dns=resolve_dns)
+
     last_error: Exception | None = None
     for attempt in range(max_retries + 1):
         try:
-            with session.request(
-                method=method.upper(),
-                url=url,
-                timeout=timeout,
-                headers=req_headers,
-                params=params,
-                json=json_body,
-                stream=True,
-            ) as response:
-                status = int(getattr(response, "status_code", 200))
-                if status in _RETRYABLE_STATUS_CODES:
-                    if attempt < max_retries:
-                        base_wait = backoff_base * (2**attempt) + random.uniform(0, 0.25)
-                        wait = (
-                            _retry_after_seconds(
-                                getattr(response, "headers", None),
-                                base_wait,
-                                _DEFAULT_MAX_RETRY_AFTER,
-                            )
-                            if status == 429
-                            else base_wait
-                        )
-                        sleep_fn(wait)
-                        continue
-                    response.raise_for_status()
+            current_url = url
+            current_method = method.upper()
+            current_json = json_body
+            current_params = params
 
-                response.raise_for_status()
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in response.iter_content(chunk_size=65536):
-                    if not chunk:
+            for hop in range(_MAX_REDIRECTS + 1):
+                with session.request(
+                    method=current_method,
+                    url=current_url,
+                    timeout=timeout,
+                    headers=req_headers,
+                    params=current_params,
+                    json=current_json,
+                    stream=True,
+                    allow_redirects=False,
+                ) as response:
+                    status = int(getattr(response, "status_code", 200))
+                    if status in _REDIRECT_STATUS_CODES:
+                        location = (
+                            getattr(response, "headers", None) or {}
+                        ).get("Location") or (
+                            getattr(response, "headers", None) or {}
+                        ).get("location")
+                        if not location:
+                            response.raise_for_status()
+                            raise ValueError(f"redirect {status} missing Location header")
+                        if hop >= _MAX_REDIRECTS:
+                            raise requests.TooManyRedirects(
+                                f"exceeded {_MAX_REDIRECTS} redirects"
+                            )
+                        next_url = urljoin(current_url, str(location).strip())
+                        validate_public_http_url(next_url, resolve_dns=resolve_dns)
+                        current_url = next_url
+                        current_params = None
+                        if status in {301, 302, 303} and current_method not in {"GET", "HEAD"}:
+                            current_method = "GET"
+                            current_json = None
                         continue
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise ValueError(f"response larger than {max_bytes} bytes; skipped")
-                    chunks.append(chunk)
-                return b"".join(chunks)
+
+                    if status in _RETRYABLE_STATUS_CODES:
+                        if attempt < max_retries:
+                            base_wait = backoff_base * (2**attempt) + random.uniform(0, 0.25)
+                            wait = (
+                                _retry_after_seconds(
+                                    getattr(response, "headers", None),
+                                    base_wait,
+                                    _DEFAULT_MAX_RETRY_AFTER,
+                                )
+                                if status == 429
+                                else base_wait
+                            )
+                            sleep_fn(wait)
+                            break
+                        response.raise_for_status()
+
+                    response.raise_for_status()
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in response.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError(f"response larger than {max_bytes} bytes; skipped")
+                        chunks.append(chunk)
+                    return b"".join(chunks)
         except (requests.Timeout, requests.ConnectionError) as exc:
             last_error = exc
             if attempt < max_retries:

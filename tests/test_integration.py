@@ -267,6 +267,8 @@ class EndToEndIntegrationTests(unittest.TestCase):
             "FEEDS_FILE": str(self.feeds_path),
             "SOURCES_FILE": str(self.sources_path),
             "OLLAMA_EMBED_MODEL": "",
+            "RESUME_PATH": "",
+            "SCHEDULE_TIMEZONE": "UTC",
         }
         with patch.dict(os.environ, env, clear=False):
             buf = io.StringIO()

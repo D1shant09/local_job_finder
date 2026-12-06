@@ -21,9 +21,11 @@ class ConfigTests(unittest.TestCase):
             "SCHEDULE_TIMEZONE": "Asia/Kolkata",
             "SCHEDULE_CRON": "0 9 * * *",
             "RESUME_PATH": resume.name,
+            "STRICT_LOCATION": "true",
         }
         with patch.dict(os.environ, env, clear=False):
             settings = Settings.from_env()
+        self.assertTrue(settings.strict_location)
         self.assertEqual(settings.db_path, PROJECT_ROOT / "data" / "jobs.db")
         self.assertEqual(settings.feeds_file, PROJECT_ROOT / "config" / "feeds.json")
         self.assertIn("Python engineer", settings.resume_text)

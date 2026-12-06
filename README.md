@@ -207,6 +207,7 @@ All settings can be provided through `.env` or process environment variables.
 | `MIN_MATCH_SCORE` | `70` | Minimum AI score to sync |
 | `SYNC_MAX_ATTEMPTS` | `50` | Maximum Notion retry attempts |
 | `ALLOWED_LOCATIONS` | `remote,india` | Comma-separated accepted locations |
+| `STRICT_LOCATION` | `false` | Reject postings with blank location or unspecified remote region |
 | `BLOCKED_COMPANIES` | — | Comma-separated company blocklist |
 | `TITLE_BLOCKLIST` | common senior titles | Comma-separated seniority keywords |
 | `USER_SKILLS` | `python,sql,…` | Skills sent to the scoring prompt |

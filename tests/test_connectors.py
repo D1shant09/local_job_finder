@@ -75,6 +75,10 @@ class ConnectorTests(unittest.TestCase):
                     "first_published": "2026-11-28T09:00:00Z",
                     "content": "&lt;p&gt;Build APIs with Python &amp; SQL.&lt;/p&gt;",
                     "departments": [{"name": "Engineering"}],
+                    "offices": [{"name": "Bengaluru HQ", "location": "Bengaluru, India"}],
+                    "pay_input_ranges": [
+                        {"min_cents": 120000000, "max_cents": 160000000, "currency_type": "INR"}
+                    ],
                     "metadata": [{"name": "Employment Type", "value": "Full-Time"}],
                 }
             ]
@@ -89,7 +93,12 @@ class ConnectorTests(unittest.TestCase):
         jobs, err = GreenhouseConnector(src).fetch(session)
         self.assertIsNone(err)
         self.assertEqual(len(jobs), 1)
+        self.assertEqual(session.calls[0][2]["params"]["pay_transparency"], "true")
         job = jobs[0]
+        self.assertEqual(job.salary_min, 1200000.0)
+        self.assertEqual(job.salary_max, 1600000.0)
+        self.assertEqual(job.currency, "INR")
+        self.assertEqual(job.raw["offices"], ["Bengaluru, India"])
         self.assertEqual(job.title, "Junior Python Engineer")
         self.assertEqual(job.company, "Acme Corp")
         self.assertEqual(job.location, "Bengaluru, India")
@@ -167,14 +176,20 @@ class ConnectorTests(unittest.TestCase):
                     "workplaceType": "Hybrid",
                     "employmentType": "FullTime",
                     "location": "Bengaluru",
+                    "address": {"postalAddress": {"addressCountry": "IN"}},
                     "jobUrl": "https://jobs.ashbyhq.com/acme/ash-1",
                     "applyUrl": "https://jobs.ashbyhq.com/acme/ash-1/application",
                     "publishedAt": "2026-12-02T12:00:00Z",
                     "descriptionPlain": "Python, FastAPI, Docker.",
                     "compensation": {
                         "compensationTierSummary": "$100K – $130K",
-                        "summaryComponents": [
-                            {"minValue": 100000, "maxValue": 130000, "currencyCode": "USD"}
+                        "compensationTiers": [
+                            {
+                                "components": [
+                                    {"compensationType": "Salary", "minValue": 100000, "maxValue": 130000, "currencyCode": "USD"},
+                                    {"compensationType": "EquityCashValue", "minValue": 50000, "maxValue": 80000, "currencyCode": "USD"},
+                                ]
+                            }
                         ],
                     },
                 },
@@ -193,6 +208,9 @@ class ConnectorTests(unittest.TestCase):
         self.assertEqual(len(jobs), 1)
         job = jobs[0]
         self.assertEqual(job.company, "Acme AI")
+        self.assertEqual(job.location, "Bengaluru")
+        self.assertEqual(job.raw["address_country"], "IN")
+        self.assertEqual(job.raw["work_mode"], "hybrid")
         self.assertEqual(job.job_type, "Full-time")
         self.assertEqual(job.salary, "$100K – $130K")
         self.assertEqual(job.raw["salary_min"], 100000.0)

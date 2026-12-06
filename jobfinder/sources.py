@@ -10,7 +10,7 @@ from pathlib import Path
 import feedparser
 import requests
 
-from .connectors.base import SourceConfig, SourceError
+from .connectors.base import SourceConfig, SourceError, request_bytes_with_retry
 from .connectors.registry import fetch_source, load_sources
 from .models import Job
 from .normalize import (
@@ -168,21 +168,18 @@ def fetch_feed(
     max_bytes: int = 8_000_000,
 ) -> tuple[list[Job], SourceError | None]:
     try:
-        with session.get(
+        raw = request_bytes_with_retry(
+            session,
+            "GET",
             feed.url,
             timeout=timeout,
-            headers={"User-Agent": _USER_AGENT, "Accept": "application/rss+xml, application/xml, text/xml, */*"},
-            stream=True,
-        ) as response:
-            response.raise_for_status()
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in response.iter_content(chunk_size=65536):
-                total += len(chunk)
-                if total > max_bytes:
-                    return [], SourceError(feed.name, f"feed larger than {max_bytes} bytes; skipped")
-                chunks.append(chunk)
-        return parse_feed_bytes(b"".join(chunks), feed)
+            max_bytes=max_bytes,
+            headers={
+                "Accept": "application/rss+xml, application/xml, text/xml, */*"
+            },
+            max_retries=0,
+        )
+        return parse_feed_bytes(raw, feed)
     except requests.RequestException as exc:
         return [], SourceError(feed.name, f"{type(exc).__name__}: {exc}")
     except Exception as exc:  # defensive: one bad feed must not stop the run

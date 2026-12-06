@@ -1,11 +1,65 @@
 {
   "sources": [
     {
-      "name": "Greenhouse — Example Company",
+      "name": "Greenhouse — HackerRank",
       "kind": "greenhouse",
-      "identifier": "example",
-      "company": "Example Company",
-      "enabled": false
+      "identifier": "hackerrank",
+      "company": "HackerRank",
+      "enabled": true
+    },
+    {
+      "name": "Greenhouse — Enterpret",
+      "kind": "greenhouse",
+      "identifier": "enterpret",
+      "company": "Enterpret",
+      "enabled": true
+    },
+    {
+      "name": "Greenhouse — CommerceIQ",
+      "kind": "greenhouse",
+      "identifier": "commerceiq",
+      "company": "CommerceIQ",
+      "enabled": true
+    },
+    {
+      "name": "Ashby — Sardine",
+      "kind": "ashby",
+      "identifier": "sardine",
+      "company": "Sardine",
+      "enabled": true,
+      "options": {
+        "include_compensation": true
+      }
+    },
+    {
+      "name": "Ashby — Ema",
+      "kind": "ashby",
+      "identifier": "ema",
+      "company": "Ema",
+      "enabled": true,
+      "options": {
+        "include_compensation": true
+      }
+    },
+    {
+      "name": "Ashby — Commure",
+      "kind": "ashby",
+      "identifier": "commure",
+      "company": "Commure",
+      "enabled": true,
+      "options": {
+        "include_compensation": true
+      }
+    },
+    {
+      "name": "Ashby — Reacher",
+      "kind": "ashby",
+      "identifier": "reacher",
+      "company": "Reacher",
+      "enabled": true,
+      "options": {
+        "include_compensation": true
+      }
     },
     {
       "name": "Lever — Example Company",
@@ -15,16 +69,6 @@
       "enabled": false,
       "options": {
         "region": "us"
-      }
-    },
-    {
-      "name": "Ashby — Example Company",
-      "kind": "ashby",
-      "identifier": "example",
-      "company": "Example Company",
-      "enabled": false,
-      "options": {
-        "include_compensation": true
       }
     },
     {

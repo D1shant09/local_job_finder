@@ -90,6 +90,58 @@ class EligibilityTests(unittest.TestCase):
         self.assertFalse(decision.eligible)
         self.assertIn("blocked company", decision.reason_text)
 
+    def test_grade_blind_member_of_technical_staff_not_blocked_by_staff(self):
+        decision = evaluate(
+            job(title="Member of Technical Staff - New Grad"),
+            settings(),
+        )
+        self.assertTrue(decision.eligible, decision.reasons)
+
+    def test_foreign_country_remote_is_rejected(self):
+        for title, loc, desc in (
+            ("Backend Engineer", "London (Remote)", "Python 0-2 years."),
+            ("Product Designer", "United States (Remote)", "0-2 years."),
+            (
+                "Mission Catalyst – Remote, U.S. Various Locations",
+                "Remote",
+                "Location: Remote, U. S. -based. 0-2 years.",
+            ),
+        ):
+            decision = evaluate(job(title=title, location=loc, description=desc), settings())
+            self.assertFalse(decision.eligible, f"{title} / {loc} should be rejected")
+            self.assertIn("location not allowed", decision.reason_text)
+
+    def test_strict_location_gates_blank_and_unspecified_remote(self):
+        strict = settings(strict_location=True)
+
+        # Blank location rejected unless text names allowed location/global
+        blank_bad = evaluate(job(location="", description="Python role."), strict)
+        self.assertFalse(blank_bad.eligible)
+        self.assertIn("missing location", blank_bad.reason_text)
+
+        blank_india = evaluate(
+            job(location="", description="Based in Bengaluru, India. 0-2 years."),
+            strict,
+        )
+        self.assertTrue(blank_india.eligible, blank_india.reasons)
+
+        # Bare "Remote" with no India/Worldwide rejected in strict mode
+        bare_remote = evaluate(job(location="Remote", description="Python 0-2 years."), strict)
+        self.assertFalse(bare_remote.eligible)
+        self.assertIn("strict mode", bare_remote.reason_text)
+
+        # Explicit India, Worldwide, and HQ-in-Berlin-role-in-India pass
+        self.assertTrue(evaluate(job(location="Remote - India"), strict).eligible)
+        self.assertTrue(evaluate(job(location="Anywhere in the World"), strict).eligible)
+        hq_elsewhere = evaluate(
+            job(
+                location="Bengaluru, India",
+                description="Our HQ is in Berlin, Germany. Role in Bengaluru.",
+            ),
+            strict,
+        )
+        self.assertTrue(hq_elsewhere.eligible, hq_elsewhere.reasons)
+
 
 if __name__ == "__main__":
     unittest.main()
