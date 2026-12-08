@@ -8,10 +8,10 @@ import re
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from .models import AIResult, Job
+from .models import AIResult, Job, UpsertResult
 from .normalize import (
     content_hash,
     fingerprint,
@@ -20,7 +20,17 @@ from .normalize import (
     text_similarity,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+_ATS_SOURCE_TYPES = {
+    "greenhouse",
+    "lever",
+    "ashby",
+    "workday",
+    "smartrecruiters",
+    "workable",
+    "recruitee",
+    "teamtailor",
+}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -96,6 +106,19 @@ CREATE TABLE IF NOT EXISTS job_embeddings (
     vector_json  TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS job_sources (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id          INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    source          TEXT    NOT NULL,
+    source_type     TEXT    NOT NULL DEFAULT '',
+    external_id     TEXT    NOT NULL DEFAULT '',
+    original_url    TEXT    NOT NULL DEFAULT '',
+    application_url TEXT    NOT NULL DEFAULT '',
+    first_seen      TEXT    NOT NULL,
+    last_seen       TEXT    NOT NULL,
+    UNIQUE(job_id, source, original_url)
+);
 """
 
 _FTS_SCHEMA = """
@@ -147,6 +170,26 @@ _V2_COLUMNS: tuple[tuple[str, str], ...] = (
     ("description_hash", "TEXT NOT NULL DEFAULT ''"),
 )
 
+_V4_JOB_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("updated_at", "TEXT"),
+    ("closed_at", "TEXT"),
+    ("reopened_at", "TEXT"),
+)
+
+_V4_RUN_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("parsed", "INTEGER NOT NULL DEFAULT 0"),
+    ("normalization_failed", "INTEGER NOT NULL DEFAULT 0"),
+    ("inserted", "INTEGER NOT NULL DEFAULT 0"),
+    ("updated", "INTEGER NOT NULL DEFAULT 0"),
+    ("exact_duplicates", "INTEGER NOT NULL DEFAULT 0"),
+    ("probable_duplicates", "INTEGER NOT NULL DEFAULT 0"),
+    ("reopened", "INTEGER NOT NULL DEFAULT 0"),
+    ("closed_expired", "INTEGER NOT NULL DEFAULT 0"),
+    ("skipped", "INTEGER NOT NULL DEFAULT 0"),
+    ("eligible_for_ai", "INTEGER NOT NULL DEFAULT 0"),
+    ("per_source_json", "TEXT"),
+)
+
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -170,13 +213,14 @@ def _is_real_external_id(
 
 
 def _disambiguated_fingerprint(
-    base_fp: str, job: Job, is_real_ext: bool
+    base_fp: str, job: Job, is_real_ext: bool, url: str = ""
 ) -> str:
-    suffix = (
-        f"ext:{job.source_type}:{job.external_id}"
-        if is_real_ext
-        else f"desc:{content_hash(job.description)[:16]}"
-    )
+    if is_real_ext:
+        suffix = f"ext:{job.source_type or job.source}:{job.external_id}"
+    elif (job.description or "").strip():
+        suffix = f"desc:{content_hash(job.description)[:16]}"
+    else:
+        suffix = f"url:{url or job.url}"
     return hashlib.sha256(f"{base_fp}|{suffix}".encode("utf-8")).hexdigest()
 
 
@@ -201,6 +245,7 @@ class Database:
             self.conn.executescript(_SCHEMA)
             self._migrate_v1_to_v2()
             self._migrate_v2_to_v3(current_ver)
+            self._migrate_v3_to_v4(current_ver)
             self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             self.conn.commit()
 
@@ -280,6 +325,44 @@ class Database:
                 ),
             )
 
+    def _migrate_v3_to_v4(self, current_ver: int) -> None:
+        job_cols = {
+            str(row["name"])
+            for row in self.conn.execute("PRAGMA table_info(jobs)").fetchall()
+        }
+        for col_name, col_def in _V4_JOB_COLUMNS:
+            if col_name not in job_cols:
+                self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_def}")
+
+        run_cols = {
+            str(row["name"])
+            for row in self.conn.execute("PRAGMA table_info(runs)").fetchall()
+        }
+        for col_name, col_def in _V4_RUN_COLUMNS:
+            if col_name not in run_cols:
+                self.conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_def}")
+
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_apply_url ON jobs(application_url)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_job_sources_job_id ON job_sources(job_id)"
+        )
+
+        if current_ver < 4:
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO job_sources
+                    (job_id, source, source_type, external_id, original_url, application_url, first_seen, last_seen)
+                SELECT id, source, source_type, external_id,
+                       CASE WHEN COALESCE(original_url, '') = '' THEN url ELSE original_url END,
+                       CASE WHEN COALESCE(application_url, '') = '' THEN url ELSE application_url END,
+                       first_seen, last_seen
+                FROM jobs
+                WHERE COALESCE(source, '') != ''
+                """
+            )
+
     def close(self) -> None:
         with self._lock:
             self.conn.close()
@@ -303,38 +386,40 @@ class Database:
     # ------------------------------------------------------------------
     # Jobs & Multi-Tier Deduplication
     # ------------------------------------------------------------------
-    def _find_duplicate_row(
-        self, conn: sqlite3.Connection, job: Job, url: str, fp: str, is_real_ext: bool
-    ) -> tuple[sqlite3.Row | None, bool]:
-        """Return ``(matching_row, should_disambiguate_fingerprint)``."""
-        # Tier 1: Canonical URL match
-        row = conn.execute(
-            "SELECT * FROM jobs WHERE url = ? ORDER BY id LIMIT 1", (url,)
-        ).fetchone()
-        if row is not None:
-            return row, False
+    @staticmethod
+    def _is_distinct_vacancy(cand: sqlite3.Row, job: Job, is_real_ext: bool) -> bool:
+        """Return True if ``cand`` and ``job`` have conflicting vacancy evidence."""
+        cand_ext_real = _is_real_external_id(
+            cand["external_id"], cand["url"], cand["original_url"]
+        )
+        if is_real_ext and cand_ext_real and cand["external_id"] != job.external_id:
+            if not (cand["source_type"] and job.source_type) or (
+                cand["source_type"] == job.source_type
+            ):
+                return True
+        cand_desc = cand["description"] or ""
+        if (
+            len(cand_desc) >= 120
+            and len(job.description or "") >= 120
+            and text_similarity(cand_desc, job.description) < 0.45
+        ):
+            return True
+        return False
 
-        # Tier 2: External ATS job ID match (scoped by source/company to avoid ID collisions)
+    def _find_duplicate_row(
+        self,
+        conn: sqlite3.Connection,
+        job: Job,
+        url: str,
+        apply_url: str,
+        fp: str,
+        is_real_ext: bool,
+    ) -> tuple[sqlite3.Row | None, bool, str]:
+        """Return ``(matching_row, should_disambiguate_fingerprint, match_kind)``."""
+        # Stage 1: Exact source / source_type + external ATS job ID match
         if is_real_ext:
-            if job.source_type and job.company:
-                row = conn.execute(
-                    """
-                    SELECT * FROM jobs
-                    WHERE external_id = ? AND source_type = ? AND LOWER(company) = LOWER(?)
-                    ORDER BY id LIMIT 1
-                    """,
-                    (job.external_id, job.source_type, job.company),
-                ).fetchone()
-            elif job.source_type:
-                row = conn.execute(
-                    """
-                    SELECT * FROM jobs
-                    WHERE external_id = ? AND source_type = ?
-                    ORDER BY id LIMIT 1
-                    """,
-                    (job.external_id, job.source_type),
-                ).fetchone()
-            elif job.source:
+            row = None
+            if job.source:
                 row = conn.execute(
                     """
                     SELECT * FROM jobs
@@ -343,54 +428,91 @@ class Database:
                     """,
                     (job.external_id, job.source),
                 ).fetchone()
+            if row is None and job.source_type and job.company:
+                row = conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    WHERE external_id = ? AND source_type = ? AND LOWER(company) = LOWER(?)
+                    ORDER BY id LIMIT 1
+                    """,
+                    (job.external_id, job.source_type, job.company),
+                ).fetchone()
+            elif row is None and job.source_type and not job.source:
+                row = conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    WHERE external_id = ? AND source_type = ?
+                    ORDER BY id LIMIT 1
+                    """,
+                    (job.external_id, job.source_type),
+                ).fetchone()
             if row is not None:
-                return row, False
+                return row, False, "external_id"
 
-        # Tier 3: Normalized fingerprint match with distinct-vacancy guards
+        # Stage 2: Canonical URL or canonical application URL match
+        row = conn.execute(
+            "SELECT * FROM jobs WHERE url = ? ORDER BY id LIMIT 1", (url,)
+        ).fetchone()
+        if row is not None:
+            return row, False, "url"
+
+        if url and not url.startswith("urn:"):
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE application_url = ? ORDER BY id LIMIT 1",
+                (url,),
+            ).fetchone()
+            if row is not None and not self._is_distinct_vacancy(row, job, is_real_ext):
+                return row, False, "url"
+
+        if apply_url and not apply_url.startswith("urn:"):
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE url = ? OR application_url = ? ORDER BY id LIMIT 1",
+                (apply_url, apply_url),
+            ).fetchone()
+            if row is not None and not self._is_distinct_vacancy(row, job, is_real_ext):
+                return row, False, "url"
+
+        # Stage 3: Guarded normalized fingerprint match
         fp_rows = conn.execute(
             "SELECT * FROM jobs WHERE fingerprint = ? ORDER BY id", (fp,)
         ).fetchall()
         if not fp_rows:
-            return None, False
+            return None, False, ""
+
+        # Blank company cannot safely auto-merge by fingerprint across distinct URLs.
+        if not (job.company or "").strip():
+            return None, True, ""
 
         for cand in fp_rows:
-            cand_ext_real = _is_real_external_id(
-                cand["external_id"], cand["url"], cand["original_url"]
-            )
-            # Guard A: Distinct external ATS IDs on the same title+company+location are separate vacancies.
-            if is_real_ext and cand_ext_real and cand["external_id"] != job.external_id:
+            if not (cand["company"] or "").strip():
                 continue
-            # Guard B: Substantial descriptions that clearly describe different roles must not merge.
-            cand_desc = cand["description"] or ""
-            if (
-                len(cand_desc) >= 120
-                and len(job.description or "") >= 120
-                and text_similarity(cand_desc, job.description) < 0.45
-            ):
+            if self._is_distinct_vacancy(cand, job, is_real_ext):
                 continue
-            return cand, False
+            return cand, False, "fingerprint"
 
         # Fingerprint collided with distinct vacancies -> disambiguate before inserting.
-        return None, True
+        return None, True, ""
 
     def _record_duplicate_candidates(
         self, conn: sqlite3.Connection, new_id: int, job: Job, now: str
-    ) -> None:
-        """Tier 4: Flag high-similarity candidates at the same company."""
-        if not job.company:
-            return
+    ) -> int | None:
+        """Stage 4: Flag high-similarity candidates at the same company without merging."""
+        if not (job.company or "").strip():
+            return None
         rows = conn.execute(
             """
             SELECT id, title, description, external_id, source_type, url, original_url
             FROM jobs
-            WHERE LOWER(company) = LOWER(?) AND id != ? AND is_active = 1
-            ORDER BY id DESC LIMIT 50
+            WHERE LOWER(company) = LOWER(?) AND id != ?
+            ORDER BY is_active DESC, id DESC LIMIT 50
             """,
             (job.company, new_id),
         ).fetchall()
         new_ext_real = _is_real_external_id(
             job.external_id, job.url, job.original_url
         )
+        best_candidate_id: int | None = None
+        best_similarity = 0.0
         for row in rows:
             cand_ext_real = _is_real_external_id(
                 row["external_id"], row["url"], row["original_url"]
@@ -407,12 +529,17 @@ class Database:
             if title_sim < 0.70:
                 continue
             cand_desc = row["description"] or ""
-            if len(job.description or "") >= 40 and len(cand_desc) >= 40:
-                desc_sim = text_similarity(job.description, cand_desc)
+            new_desc = job.description or ""
+            if len(new_desc) >= 40 and len(cand_desc) >= 40:
+                desc_sim = text_similarity(new_desc, cand_desc)
                 similarity = 0.4 * title_sim + 0.6 * desc_sim
+            elif not new_desc.strip() and not cand_desc.strip():
+                # Guard against blindly flagging empty-description title matches unless nearly identical.
+                similarity = title_sim if title_sim >= 0.90 else 0.0
             else:
                 similarity = title_sim
             if similarity >= 0.80:
+                cand_id = int(row["id"])
                 reason = (
                     f"same company ({job.company}), "
                     f"title_sim={title_sim:.2f}, overall={similarity:.2f}"
@@ -423,19 +550,52 @@ class Database:
                         (job_id, candidate_job_id, similarity, reason, created_at)
                     VALUES (?, ?, ?, ?, ?)
                     """,
-                    (new_id, int(row["id"]), round(similarity, 4), reason, now),
+                    (new_id, cand_id, round(similarity, 4), reason, now),
                 )
+                if similarity > best_similarity:
+                    best_similarity = similarity
+                    best_candidate_id = cand_id
+        return best_candidate_id
 
-    def add_job(self, job: Job) -> tuple[int, bool]:
-        """Insert a job, returning ``(id, is_new)``.
+    @staticmethod
+    def _record_job_source(
+        conn: sqlite3.Connection, job_id: int, job: Job, now: str
+    ) -> None:
+        source = (job.source or "").strip() or (job.source_type or "unknown")
+        orig_url = (job.original_url or job.url or "").strip()
+        apply_url = (job.application_url or job.url or "").strip()
+        conn.execute(
+            """
+            INSERT INTO job_sources
+                (job_id, source, source_type, external_id, original_url, application_url, first_seen, last_seen)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(job_id, source, original_url) DO UPDATE SET
+                source_type     = CASE WHEN COALESCE(excluded.source_type, '') != '' THEN excluded.source_type ELSE job_sources.source_type END,
+                external_id     = CASE WHEN COALESCE(excluded.external_id, '') != '' THEN excluded.external_id ELSE job_sources.external_id END,
+                application_url = CASE WHEN COALESCE(excluded.application_url, '') != '' THEN excluded.application_url ELSE job_sources.application_url END,
+                last_seen       = excluded.last_seen
+            """,
+            (
+                job_id,
+                source,
+                job.source_type,
+                job.external_id,
+                orig_url,
+                apply_url,
+                now,
+                now,
+            ),
+        )
 
-        Deduplicates using canonical URL, external ATS ID, and guarded
-        normalized fingerprint matching, plus similarity candidate detection.
-        """
+    def upsert_job(self, job: Job, max_age_days: int = 0) -> UpsertResult:
+        """Insert or refresh a job and return a detailed :class:`UpsertResult`."""
         normalize_job(job)
         fp = job.fingerprint or fingerprint(job.title, job.company, job.location, job.url)
         url = normalize_url(job.url) or f"urn:jobfinder:{fp}"
         job.url = url
+        apply_url = normalize_url(job.application_url) if job.application_url else ""
+        if apply_url:
+            job.application_url = apply_url
         is_real_ext = _is_real_external_id(
             job.external_id, url, job.original_url
         )
@@ -443,25 +603,49 @@ class Database:
         now = _iso(utcnow())
 
         with self._write() as conn:
-            match, disambiguate = self._find_duplicate_row(
-                conn, job, url, fp, is_real_ext
+            match, disambiguate, match_kind = self._find_duplicate_row(
+                conn, job, url, apply_url, fp, is_real_ext
             )
             if match is not None:
-                self._refresh_duplicate(conn, int(match["id"]), job, now, desc_hash)
-                return int(match["id"]), False
+                job_id = int(match["id"])
+                prev_status = str(match["status"] or "")
+                updated, content_changed, reopened = self._refresh_duplicate(
+                    conn, match, job, now, desc_hash, max_age_days=max_age_days
+                )
+                self._record_job_source(conn, job_id, job, now)
+                outcome = "reopened" if reopened else ("updated" if updated else "exact_duplicate")
+                return UpsertResult(
+                    job_id=job_id,
+                    outcome=outcome,
+                    is_new=False,
+                    content_changed=content_changed,
+                    reopened=reopened,
+                    previous_status=prev_status,
+                )
 
             if disambiguate:
-                fp = _disambiguated_fingerprint(fp, job, is_real_ext)
+                fp = _disambiguated_fingerprint(fp, job, is_real_ext, url=url)
                 job.fingerprint = fp
                 # Re-check in case this exact disambiguated vacancy already exists.
                 again = conn.execute(
                     "SELECT * FROM jobs WHERE fingerprint = ? LIMIT 1", (fp,)
                 ).fetchone()
                 if again is not None:
-                    self._refresh_duplicate(
-                        conn, int(again["id"]), job, now, desc_hash
+                    job_id = int(again["id"])
+                    prev_status = str(again["status"] or "")
+                    updated, content_changed, reopened = self._refresh_duplicate(
+                        conn, again, job, now, desc_hash, max_age_days=max_age_days
                     )
-                    return int(again["id"]), False
+                    self._record_job_source(conn, job_id, job, now)
+                    outcome = "reopened" if reopened else ("updated" if updated else "exact_duplicate")
+                    return UpsertResult(
+                        job_id=job_id,
+                        outcome=outcome,
+                        is_new=False,
+                        content_changed=content_changed,
+                        reopened=reopened,
+                        previous_status=prev_status,
+                    )
 
             try:
                 cur = conn.execute(
@@ -472,8 +656,8 @@ class Database:
                          first_seen, last_seen, job_id, source_type, original_url,
                          application_url, country, work_mode, employment_type,
                          experience_level, required_skills, salary_min, salary_max,
-                         currency, posted_date, is_active, description_hash)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         currency, posted_date, is_active, description_hash, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         fp,
@@ -504,11 +688,18 @@ class Database:
                         job.posted_date,
                         1 if job.is_active else 0,
                         desc_hash,
+                        now,
                     ),
                 )
                 new_id = int(cur.lastrowid)
-                self._record_duplicate_candidates(conn, new_id, job, now)
-                return new_id, True
+                self._record_job_source(conn, new_id, job, now)
+                probable_id = self._record_duplicate_candidates(conn, new_id, job, now)
+                return UpsertResult(
+                    job_id=new_id,
+                    outcome="inserted",
+                    is_new=True,
+                    probable_duplicate_of=probable_id,
+                )
             except sqlite3.IntegrityError:
                 row = conn.execute(
                     "SELECT * FROM jobs WHERE fingerprint = ? OR url = ? ORDER BY id LIMIT 1",
@@ -516,74 +707,168 @@ class Database:
                 ).fetchone()
                 if row is None:
                     raise
-                self._refresh_duplicate(conn, int(row["id"]), job, now, desc_hash)
-                return int(row["id"]), False
+                job_id = int(row["id"])
+                prev_status = str(row["status"] or "")
+                updated, content_changed, reopened = self._refresh_duplicate(
+                    conn, row, job, now, desc_hash, max_age_days=max_age_days
+                )
+                self._record_job_source(conn, job_id, job, now)
+                outcome = "reopened" if reopened else ("updated" if updated else "exact_duplicate")
+                return UpsertResult(
+                    job_id=job_id,
+                    outcome=outcome,
+                    is_new=False,
+                    content_changed=content_changed,
+                    reopened=reopened,
+                    previous_status=prev_status,
+                )
+
+    def add_job(self, job: Job) -> tuple[int, bool]:
+        """Insert a job, returning ``(id, is_new)``."""
+        res = self.upsert_job(job)
+        return res.job_id, res.is_new
 
     @staticmethod
     def _refresh_duplicate(
         conn: sqlite3.Connection,
-        job_id: int,
+        existing: sqlite3.Row,
         job: Job,
         now: str,
         desc_hash: str = "",
-    ) -> None:
+        max_age_days: int = 0,
+    ) -> tuple[bool, bool, bool]:
+        """Refresh an existing job row; return ``(updated, content_changed, reopened)``."""
+        job_id = int(existing["id"])
+        keys = set(existing.keys())
+        new_hash = desc_hash or content_hash(job.description)
+        old_hash = (existing["description_hash"] if "description_hash" in keys else "") or ""
+        old_desc = existing["description"] or ""
+        old_src_type = (existing["source_type"] if "source_type" in keys else "") or ""
+        was_active = bool(existing["is_active"]) if "is_active" in keys else True
+
+        is_stale_rss_over_ats = (
+            old_src_type in _ATS_SOURCE_TYPES
+            and (job.source_type or "") in {"", "rss", "atom"}
+        )
+        effective_posted = (
+            job.posted_date
+            or job.posted_at
+            or (existing["posted_date"] if "posted_date" in keys else "")
+            or existing["posted_at"]
+            or ""
+        )[:10]
+        is_expired_by_age = False
+        if max_age_days > 0 and effective_posted and len(effective_posted) == 10:
+            cutoff_str = (utcnow().date() - timedelta(days=max_age_days)).isoformat()
+            is_expired_by_age = effective_posted < cutoff_str
+
+        # Never ping-pong an already-expired job back to active just because its feed still lists it.
+        reopened = (
+            (not was_active)
+            and (not is_stale_rss_over_ats)
+            and (not is_expired_by_age)
+            and bool(job.is_active)
+        )
+
+        incoming_desc_rich = bool((job.description or "").strip()) and (
+            len(job.description or "") >= len(old_desc)
+            or (old_hash != new_hash and len(job.description or "") >= 80)
+        )
+        desc_changed = (
+            bool(old_hash)
+            and bool(job.description.strip())
+            and new_hash != old_hash
+            and incoming_desc_rich
+        )
+        # Also detect enriched missing metadata (company, location, salary, description)
+        metadata_enriched = any(
+            [
+                not (existing["company"] or "").strip() and bool((job.company or "").strip()),
+                not (existing["location"] or "").strip() and bool((job.location or "").strip()),
+                not old_desc.strip() and bool((job.description or "").strip()),
+                not (existing["salary"] or "").strip() and bool((job.salary or "").strip()),
+            ]
+        )
+        content_changed = desc_changed or metadata_enriched
+        updated = content_changed or reopened
+
         skills_json = json.dumps(job.required_skills) if job.required_skills else "[]"
+        if is_stale_rss_over_ats or (not was_active and is_expired_by_age):
+            next_active = existing["is_active"]
+        else:
+            next_active = 1
+        next_desc = job.description if desc_changed else old_desc
+        if not old_desc.strip() and job.description.strip():
+            next_desc = job.description
+        next_hash = new_hash if (desc_changed or not old_hash) else old_hash
+
         conn.execute(
             """
             UPDATE jobs SET
                 last_seen        = ?,
-                is_active        = CASE
-                    WHEN source_type IN ('greenhouse', 'lever', 'ashby', 'workday')
-                         AND ? IN ('', 'rss', 'atom')
-                    THEN is_active
-                    ELSE 1
-                END,
+                is_active        = ?,
+                reopened_at      = CASE WHEN ? THEN ? ELSE reopened_at END,
+                closed_at        = CASE WHEN ? THEN NULL ELSE closed_at END,
+                updated_at       = CASE WHEN ? THEN ? ELSE updated_at END,
                 company          = CASE WHEN COALESCE(company,'')  = '' THEN ? ELSE company  END,
                 location         = CASE WHEN COALESCE(location,'') = '' THEN ? ELSE location END,
-                description      = CASE WHEN COALESCE(description,'') = '' THEN ? ELSE description END,
+                description      = CASE WHEN ? THEN ? WHEN COALESCE(description,'') = '' THEN ? ELSE description END,
                 job_type         = CASE WHEN COALESCE(job_type,'') = '' THEN ? ELSE job_type END,
                 salary           = CASE WHEN COALESCE(salary,'')   = '' THEN ? ELSE salary   END,
                 posted_at        = COALESCE(posted_at, ?),
                 posted_date      = COALESCE(posted_date, ?),
                 source_type      = CASE WHEN COALESCE(source_type,'') = '' THEN ? ELSE source_type END,
+                external_id      = CASE WHEN COALESCE(external_id,'') = '' THEN ? ELSE external_id END,
                 original_url     = CASE WHEN COALESCE(original_url,'') = '' THEN ? ELSE original_url END,
                 application_url  = CASE WHEN COALESCE(application_url,'') = '' THEN ? ELSE application_url END,
                 country          = CASE WHEN COALESCE(country,'') = '' THEN ? ELSE country END,
                 work_mode        = CASE WHEN COALESCE(work_mode,'') IN ('', 'unknown') THEN ? ELSE work_mode END,
                 employment_type  = CASE WHEN COALESCE(employment_type,'') = '' THEN ? ELSE employment_type END,
                 experience_level = CASE WHEN COALESCE(experience_level,'') IN ('', 'unknown') THEN ? ELSE experience_level END,
-                required_skills  = CASE WHEN COALESCE(required_skills,'[]') IN ('', '[]') THEN ? ELSE required_skills END,
+                required_skills  = CASE WHEN ? AND ? != '[]' THEN ? WHEN COALESCE(required_skills,'[]') IN ('', '[]') THEN ? ELSE required_skills END,
                 salary_min       = COALESCE(salary_min, ?),
                 salary_max       = COALESCE(salary_max, ?),
                 currency         = CASE WHEN COALESCE(currency,'') = '' THEN ? ELSE currency END,
-                description_hash = CASE WHEN COALESCE(description_hash,'') = '' THEN ? ELSE description_hash END
+                description_hash = ?
             WHERE id = ?
             """,
             (
                 now,
-                job.source_type,
+                next_active,
+                1 if reopened else 0,
+                now,
+                1 if reopened else 0,
+                1 if updated else 0,
+                now,
                 job.company,
                 job.location,
+                1 if desc_changed else 0,
+                next_desc,
                 job.description,
                 job.job_type,
                 job.salary,
                 job.posted_at,
                 job.posted_date,
                 job.source_type,
+                job.external_id,
                 job.original_url,
                 job.application_url,
                 job.country,
                 job.work_mode,
                 job.employment_type,
                 job.experience_level,
+                1 if desc_changed else 0,
+                skills_json,
+                skills_json,
                 skills_json,
                 job.salary_min,
                 job.salary_max,
                 job.currency,
-                desc_hash or content_hash(job.description),
+                next_hash,
                 job_id,
             ),
         )
+        return updated, content_changed, reopened
 
     def get_duplicate_candidates(
         self, job_id: int | None = None, limit: int = 50
@@ -603,26 +888,78 @@ class Database:
                 (limit,),
             ).fetchall()
 
+    def get_job_sources(self, job_id: int) -> list[sqlite3.Row]:
+        with self._lock:
+            return self.conn.execute(
+                "SELECT * FROM job_sources WHERE job_id = ? ORDER BY id",
+                (job_id,),
+            ).fetchall()
+
+    def has_ai_evaluation(self, job_id: int) -> bool:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT ai_score FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+        return bool(row and row["ai_score"] is not None)
+
     def mark_inactive_missing(
-        self, source: str, active_urls: set[str]
+        self,
+        source: str,
+        active_urls: set[str],
+        active_external_ids: set[str] | None = None,
     ) -> int:
         """Mark previously active jobs from ``source`` inactive if absent."""
+        now = _iso(utcnow())
+        ext_ids = active_external_ids or set()
         with self._write() as conn:
             rows = conn.execute(
-                "SELECT id, url FROM jobs WHERE source = ? AND is_active = 1",
+                "SELECT id, url, external_id FROM jobs WHERE source = ? AND is_active = 1",
                 (source,),
             ).fetchall()
             to_deactivate = [
-                int(r["id"]) for r in rows if r["url"] not in active_urls
+                int(r["id"])
+                for r in rows
+                if r["url"] not in active_urls
+                and not (r["external_id"] and r["external_id"] in ext_ids)
             ]
             if not to_deactivate:
                 return 0
             placeholders = ",".join("?" for _ in to_deactivate)
             conn.execute(
-                f"UPDATE jobs SET is_active = 0 WHERE id IN ({placeholders})",
-                to_deactivate,
+                f"UPDATE jobs SET is_active = 0, closed_at = COALESCE(closed_at, ?), updated_at = ? WHERE id IN ({placeholders})",
+                [now, now, *to_deactivate],
             )
             return len(to_deactivate)
+
+    def mark_expired(self, max_age_days: int, today: date | None = None) -> int:
+        """Mark active postings older than ``max_age_days`` inactive."""
+        if max_age_days <= 0:
+            return 0
+        ref_day = today or utcnow().date()
+        cutoff_str = (ref_day - timedelta(days=max_age_days)).isoformat()
+        now = _iso(utcnow())
+        with self._write() as conn:
+            rows = conn.execute(
+                "SELECT id, posted_date, posted_at, last_seen FROM jobs WHERE is_active = 1"
+            ).fetchall()
+            to_expire: list[int] = []
+            for row in rows:
+                posted = (row["posted_date"] or row["posted_at"] or "")[:10]
+                last_seen = (row["last_seen"] or "")[:10]
+                if posted and len(posted) == 10 and posted < cutoff_str:
+                    # Only expire by posted date if not refreshed today or stale overall.
+                    if not last_seen or last_seen < cutoff_str or posted < cutoff_str:
+                        to_expire.append(int(row["id"]))
+                elif not posted and last_seen and len(last_seen) == 10 and last_seen < cutoff_str:
+                    to_expire.append(int(row["id"]))
+            if not to_expire:
+                return 0
+            placeholders = ",".join("?" for _ in to_expire)
+            conn.execute(
+                f"UPDATE jobs SET is_active = 0, closed_at = COALESCE(closed_at, ?), updated_at = ? WHERE id IN ({placeholders})",
+                [now, now, *to_expire],
+            )
+            return len(to_expire)
 
     def get_job(self, job_id: int) -> Job | None:
         with self._lock:
@@ -782,7 +1119,7 @@ class Database:
     def pending_scoring(self, limit: int = 50) -> list[Job]:
         with self._lock:
             rows = self.conn.execute(
-                "SELECT * FROM jobs WHERE status IN ('new', 'ai_failed') ORDER BY id LIMIT ?",
+                "SELECT * FROM jobs WHERE status IN ('new', 'ai_failed') AND is_active = 1 ORDER BY id LIMIT ?",
                 (limit,),
             ).fetchall()
         return [self._row_to_job(r) for r in rows]
@@ -818,26 +1155,42 @@ class Database:
 
     def finish_run(self, run_id: int, stats: dict, status: str = "ok") -> None:
         errors = stats.get("errors") or []
+        per_source = stats.get("per_source")
         with self._write() as conn:
             conn.execute(
                 """
-                UPDATE runs SET finished_at = ?, status = ?, fetched = ?, new = ?,
-                    duplicates = ?, rejected = ?, scored = ?, synced = ?,
-                    sync_failed = ?, ai_unavailable = ?, error = ?
+                UPDATE runs SET
+                    finished_at = ?, status = ?, fetched = ?, parsed = ?,
+                    normalization_failed = ?, new = ?, inserted = ?, updated = ?,
+                    duplicates = ?, exact_duplicates = ?, probable_duplicates = ?,
+                    reopened = ?, closed_expired = ?, skipped = ?, eligible_for_ai = ?,
+                    rejected = ?, scored = ?, synced = ?, sync_failed = ?,
+                    ai_unavailable = ?, error = ?, per_source_json = ?
                 WHERE id = ?
                 """,
                 (
                     _iso(utcnow()),
                     status,
                     stats.get("fetched", 0),
+                    stats.get("parsed", 0),
+                    stats.get("normalization_failed", 0),
                     stats.get("new", 0),
+                    stats.get("inserted", 0),
+                    stats.get("updated", 0),
                     stats.get("duplicates", 0),
+                    stats.get("exact_duplicates", 0),
+                    stats.get("probable_duplicates", 0),
+                    stats.get("reopened", 0),
+                    stats.get("closed_expired", 0),
+                    stats.get("skipped", 0),
+                    stats.get("eligible_for_ai", 0),
                     stats.get("rejected", 0),
                     stats.get("scored", 0),
                     stats.get("synced", 0),
                     stats.get("sync_failed", 0),
                     stats.get("ai_unavailable", 0),
                     "\n".join(errors)[:4000] or None,
+                    json.dumps(per_source) if per_source is not None else None,
                     run_id,
                 ),
             )

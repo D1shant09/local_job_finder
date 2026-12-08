@@ -8,6 +8,7 @@ from ..models import Job
 from ..normalize import collapse_ws, fingerprint, normalize_url, parse_date, truncate
 from .base import (
     BaseConnector,
+    FetchStats,
     SourceConfig,
     SourceError,
     clean_html_text,
@@ -130,9 +131,11 @@ class LeverConnector(BaseConnector):
             )
 
         company = self.source.company or humanize_slug(slug)
+        fstats = FetchStats(raw_count=len(data))
         jobs: list[Job] = []
         for item in data:
             if not isinstance(item, dict):
+                fstats.add_skip("invalid_item")
                 continue
             title = collapse_ws(str(item.get("text") or ""))
             original_url = str(
@@ -141,6 +144,7 @@ class LeverConnector(BaseConnector):
             application_url = str(item.get("applyUrl") or original_url).strip()
             canonical_url = normalize_url(original_url)
             if not title or not canonical_url:
+                fstats.add_skip("missing_title_or_url")
                 continue
 
             categories = item.get("categories") or {}
@@ -196,4 +200,6 @@ class LeverConnector(BaseConnector):
                     },
                 )
             )
+        fstats.parsed_count = len(jobs)
+        self.last_stats = fstats
         return jobs, None

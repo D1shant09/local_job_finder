@@ -10,6 +10,7 @@ from ..models import Job
 from ..normalize import collapse_ws, fingerprint, normalize_url, parse_date
 from .base import (
     BaseConnector,
+    FetchStats,
     SourceConfig,
     SourceError,
     clean_html_text,
@@ -127,14 +128,17 @@ class GreenhouseConnector(BaseConnector):
             )
 
         company = self.source.company or humanize_slug(board)
+        fstats = FetchStats(raw_count=len(data["jobs"]))
         jobs: list[Job] = []
         for item in data["jobs"]:
             if not isinstance(item, dict):
+                fstats.add_skip("invalid_item")
                 continue
             title = collapse_ws(str(item.get("title") or ""))
             original_url = str(item.get("absolute_url") or "").strip()
             canonical_url = normalize_url(original_url)
             if not title or not canonical_url:
+                fstats.add_skip("missing_title_or_url")
                 continue
 
             loc_obj = item.get("location")
@@ -194,4 +198,6 @@ class GreenhouseConnector(BaseConnector):
                     },
                 )
             )
+        fstats.parsed_count = len(jobs)
+        self.last_stats = fstats
         return jobs, None

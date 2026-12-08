@@ -11,10 +11,15 @@ from jobfinder.connectors import (
     GreenhouseConnector,
     LeverConnector,
     RSSConnector,
+    RecruiteeConnector,
+    SmartRecruitersConnector,
     SourceConfig,
+    TeamtailorConnector,
+    WorkableConnector,
     WorkdayConnector,
     build_connector,
     fetch_source,
+    fetch_source_with_stats,
     load_sources,
 )
 
@@ -369,6 +374,181 @@ class ConnectorTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             build_connector(SourceConfig(name="Bad", kind="unknown_ats"))
+
+    def test_smartrecruiters_connector_normalizes_and_paginates(self):
+        def handler(method, url, **kwargs):
+            if url.endswith("/postings"):
+                offset = (kwargs.get("params") or {}).get("offset", 0)
+                if offset == 0:
+                    return FakeResponse(
+                        200,
+                        payload={
+                            "totalFound": 2,
+                            "content": [
+                                {
+                                    "id": "sr-1",
+                                    "name": "Junior Backend Engineer",
+                                    "releasedDate": "2026-12-01T10:00:00Z",
+                                    "location": {"city": "Bengaluru", "region": "KA", "country": "in", "remote": False, "hybrid": True},
+                                    "typeOfEmployment": {"label": "Full-time"},
+                                    "experienceLevel": {"id": "entry_level"},
+                                }
+                            ],
+                        },
+                    )
+                return FakeResponse(
+                    200,
+                    payload={
+                        "totalFound": 2,
+                        "content": [
+                            {
+                                "id": "",
+                                "name": "Invalid Missing ID",
+                            }
+                        ],
+                    },
+                )
+            if url.endswith("/postings/sr-1"):
+                return FakeResponse(
+                    200,
+                    payload={
+                        "postingUrl": "https://jobs.smartrecruiters.com/Acme/sr-1",
+                        "applyUrl": "https://jobs.smartrecruiters.com/Acme/sr-1?apply=true",
+                        "jobAd": {
+                            "sections": {
+                                "jobDescription": {"title": "Role", "text": "<p>Python and FastAPI services.</p>"},
+                            }
+                        },
+                    },
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        session = FakeSession(handler)
+        src = SourceConfig(
+            name="SR: Acme",
+            kind="smartrecruiters",
+            identifier="Acme",
+            company="Acme",
+            options={"page_size": 1, "max_pages": 2, "fetch_details": True},
+        )
+        jobs, err, fstats = fetch_source_with_stats(session, src)
+        self.assertIsNone(err)
+        self.assertEqual(fstats.raw_count, 2)
+        self.assertEqual(fstats.parsed_count, 1)
+        self.assertEqual(fstats.skipped_reasons.get("missing_title_or_id"), 1)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].external_id, "sr-1")
+        self.assertIn("Hybrid", jobs[0].location)
+        self.assertIn("FastAPI", jobs[0].description)
+
+    def test_workable_connector_groups_multi_location_shortcodes(self):
+        payload = {
+            "name": "Acme Works",
+            "jobs": [
+                {
+                    "shortcode": "WK100",
+                    "title": "Python Developer",
+                    "url": "https://apply.workable.com/acme/j/WK100/?utm_source=board",
+                    "city": "Bengaluru",
+                    "state": "KA",
+                    "country": "India",
+                    "telecommuting": False,
+                    "published_on": "2026-12-03",
+                    "type": "Full-time",
+                    "description": "<p>Build backend APIs.</p>",
+                },
+                {
+                    "shortcode": "WK100",
+                    "title": "Python Developer",
+                    "url": "https://apply.workable.com/acme/j/WK100/",
+                    "city": "Hyderabad",
+                    "state": "TS",
+                    "country": "India",
+                    "telecommuting": True,
+                    "published_on": "2026-12-03",
+                    "type": "Full-time",
+                    "description": "<p>Build backend APIs.</p>",
+                },
+            ],
+        }
+        session = FakeSession(lambda m, u, **kw: FakeResponse(200, payload=payload))
+        src = SourceConfig(name="WK: Acme", kind="workable", identifier="acme")
+        jobs, err, fstats = fetch_source_with_stats(session, src)
+        self.assertIsNone(err)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(fstats.raw_count, 2)
+        self.assertEqual(jobs[0].external_id, "WK100")
+        self.assertIn("Bengaluru", jobs[0].location)
+        self.assertIn("Hyderabad", jobs[0].location)
+        self.assertIn("Remote", jobs[0].location)
+
+    def test_recruitee_connector_normalizes_offers_and_salary(self):
+        payload = {
+            "offers": [
+                {
+                    "id": 987,
+                    "title": "Backend Engineer",
+                    "careers_url": "https://acme.recruitee.com/o/backend-engineer",
+                    "careers_apply_url": "https://acme.recruitee.com/o/backend-engineer/c/new",
+                    "location": "Bengaluru, India",
+                    "remote": False,
+                    "hybrid": True,
+                    "country_code": "IN",
+                    "employment_type_code": "fulltime",
+                    "created_at": "2026-12-02T09:00:00Z",
+                    "description": "<p>Python and PostgreSQL.</p>",
+                    "requirements": "<p>0-2 years experience.</p>",
+                    "salary": {"currency": "INR", "min": 1000000, "max": 1500000, "period": "year"},
+                }
+            ]
+        }
+        session = FakeSession(lambda m, u, **kw: FakeResponse(200, payload=payload))
+        src = SourceConfig(name="RC: Acme", kind="recruitee", identifier="acme", company="Acme")
+        jobs, err = RecruiteeConnector(src).fetch(session)
+        self.assertIsNone(err)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].external_id, "987")
+        self.assertEqual(jobs[0].job_type, "Full-time")
+        self.assertEqual(jobs[0].salary_min, 1000000.0)
+        self.assertEqual(jobs[0].currency, "INR")
+        self.assertEqual(jobs[0].raw["application_url"], "https://acme.recruitee.com/o/backend-engineer/c/new")
+
+    def test_teamtailor_connector_parses_rss_and_json_ld(self):
+        rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:tt="https://teamtailor.com/rss">
+  <channel>
+    <title>Acme Careers</title>
+    <item>
+      <title>Platform Engineer</title>
+      <link>https://careers.acme.test/jobs/445566-platform-engineer</link>
+      <description><![CDATA[<p>Summary</p>]]></description>
+      <pubDate>Fri, 04 Dec 2026 10:00:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>"""
+        html_detail = b"""<html><head><script type="application/ld+json">
+        {"@type": "JobPosting", "jobLocation": {"address": {"addressLocality": "Bengaluru", "addressCountry": "IN"}}, "employmentType": "FULL_TIME", "description": "<p>Kubernetes and Go services.</p>"}
+        </script></head></html>"""
+
+        def handler(method, url, **kwargs):
+            if url.endswith("/jobs.rss"):
+                return FakeResponse(200, raw_bytes=rss)
+            return FakeResponse(200, raw_bytes=html_detail)
+
+        session = FakeSession(handler)
+        src = SourceConfig(
+            name="TT: Acme",
+            kind="teamtailor",
+            url="https://careers.acme.test",
+            company="Acme",
+            options={"fetch_details": True},
+        )
+        jobs, err = TeamtailorConnector(src).fetch(session)
+        self.assertIsNone(err)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].external_id, "445566")
+        self.assertEqual(jobs[0].location, "Bengaluru, IN")
+        self.assertIn("Kubernetes", jobs[0].description)
 
 
 if __name__ == "__main__":

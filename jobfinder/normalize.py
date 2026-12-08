@@ -18,10 +18,14 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 _TRACKING_PARAMS = {
+    "ashby_jid",
     "fbclid",
     "gclid",
+    "gh_jid",
     "gh_src",
     "igshid",
+    "lever-origin",
+    "lever-source",
     "mc_cid",
     "mc_eid",
     "ref",
@@ -33,7 +37,7 @@ _TRACKING_PARAMS = {
     "_hsenc",
     "_hsmi",
 }
-_TRACKING_PREFIXES = ("utm_", "pk_", "mtm_")
+_TRACKING_PREFIXES = ("utm_", "pk_", "mtm_", "lever-")
 _DISALLOWED_SCHEMES = ("javascript:", "vbscript:", "data:", "file:", "about:", "blob:")
 
 _EMPLOYMENT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (

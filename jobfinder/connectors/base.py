@@ -90,6 +90,20 @@ class SourceError:
 
 
 @dataclass
+class FetchStats:
+    raw_count: int = 0
+    parsed_count: int = 0
+    skipped: int = 0
+    skipped_reasons: dict[str, int] = field(default_factory=dict)
+
+    def add_skip(self, reason: str, count: int = 1) -> None:
+        if count <= 0:
+            return
+        self.skipped += count
+        self.skipped_reasons[reason] = self.skipped_reasons.get(reason, 0) + count
+
+
+@dataclass
 class SourceConfig:
     """Configuration for any ingestion source (RSS/Atom or direct ATS)."""
 
@@ -290,6 +304,7 @@ class BaseConnector(ABC):
     ) -> None:
         self.source = source
         self.sleep_fn = sleep_fn
+        self.last_stats = FetchStats()
 
     @abstractmethod
     def fetch(

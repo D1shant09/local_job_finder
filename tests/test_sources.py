@@ -3,7 +3,7 @@ import os
 import tempfile
 import unittest
 
-from jobfinder.sources import Feed, load_feeds, parse_feed_bytes
+from jobfinder.sources import Feed, load_feeds, parse_feed_bytes, parse_feed_with_stats
 
 FEED_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
@@ -64,6 +64,47 @@ class SourceTests(unittest.TestCase):
                 )
             feeds = load_feeds(path)
             self.assertEqual([f.name for f in feeds], ["A"])
+
+    def test_extracts_himalayas_and_job_listing_namespaces_with_stats(self):
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+     xmlns:himalayasJobs="https://himalayas.app/jobs/rss"
+     xmlns:job_listing="https://jobicy.com/rss">
+  <channel>
+    <title>Aggregated Jobs</title>
+    <item>
+      <title>Backend Python Engineer</title>
+      <link>https://himalayas.app/companies/nimbus/jobs/backend-1?utm_source=feed</link>
+      <description><![CDATA[<p>Build FastAPI services in Python.</p>]]></description>
+      <himalayasJobs:companyName>Nimbus AI</himalayasJobs:companyName>
+      <himalayasJobs:locationRestriction>India</himalayasJobs:locationRestriction>
+      <guid>him-1</guid>
+    </item>
+    <item>
+      <title>Platform Developer</title>
+      <link>https://jobicy.com/jobs/plat-2</link>
+      <description><![CDATA[<p>Go and Kubernetes services.</p>]]></description>
+      <job_listing:company>Orbit Tech</job_listing:company>
+      <job_listing:location>Bengaluru, India</job_listing:location>
+      <guid>jobicy-2</guid>
+    </item>
+    <item>
+      <title></title>
+      <link>https://example.com/missing-title</link>
+    </item>
+  </channel>
+</rss>
+"""
+        jobs, err, fstats = parse_feed_with_stats(xml, Feed("Himalayas + Jobicy", "https://example.com/rss"))
+        self.assertIsNone(err)
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(fstats.raw_count, 3)
+        self.assertEqual(fstats.parsed_count, 2)
+        self.assertEqual(fstats.skipped_reasons.get("missing_title_or_url"), 1)
+        self.assertEqual(jobs[0].company, "Nimbus AI")
+        self.assertEqual(jobs[0].location, "India")
+        self.assertEqual(jobs[1].company, "Orbit Tech")
+        self.assertEqual(jobs[1].location, "Bengaluru, India")
 
 
 if __name__ == "__main__":

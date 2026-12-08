@@ -10,7 +10,7 @@ from pathlib import Path
 import feedparser
 import requests
 
-from .connectors.base import SourceConfig, SourceError, request_bytes_with_retry
+from .connectors.base import FetchStats, SourceConfig, SourceError, request_bytes_with_retry
 from .connectors.registry import fetch_source, load_sources
 from .models import Job
 from .normalize import (
@@ -61,7 +61,13 @@ def load_feeds(path: str | Path) -> list[Feed]:
 
 def _extract_company(title: str, entry, feed: Feed) -> tuple[str, str]:
     company = collapse_ws(
-        str(entry.get("company") or entry.get("author") or "")
+        str(
+            entry.get("company")
+            or entry.get("himalayasjobs_companyname")
+            or entry.get("job_listing_company")
+            or entry.get("author")
+            or ""
+        )
     )
     clean_title = collapse_ws(title)
     if not company:
@@ -86,7 +92,13 @@ def _extract_company(title: str, entry, feed: Feed) -> tuple[str, str]:
 
 def _extract_location(entry, title: str) -> str:
     location = collapse_ws(
-        str(entry.get("location") or entry.get("region") or "")
+        str(
+            entry.get("location")
+            or entry.get("himalayasjobs_locationrestriction")
+            or entry.get("job_listing_location")
+            or entry.get("region")
+            or ""
+        )
     )
     if not location:
         for tag in entry.get("tags", []) or []:
@@ -111,20 +123,25 @@ def _extract_job_type(entry, description: str) -> str:
     return match.group(1).title() if match else ""
 
 
-def parse_feed_bytes(content: bytes | str, feed: Feed) -> tuple[list[Job], SourceError | None]:
+def parse_feed_with_stats(
+    content: bytes | str, feed: Feed
+) -> tuple[list[Job], SourceError | None, FetchStats]:
     parsed = feedparser.parse(content)
     entries = parsed.get("entries") or []
+    stats = FetchStats(raw_count=len(entries))
     if not entries:
         reason = "no entries"
         if parsed.get("bozo"):
             reason = f"malformed feed: {parsed.get('bozo_exception')}"
-        return [], SourceError(feed.name, reason)
+        return [], SourceError(feed.name, reason), stats
 
     jobs: list[Job] = []
     for entry in entries:
         raw_title = collapse_ws(str(entry.get("title") or ""))
-        link = normalize_url(str(entry.get("link") or ""))
+        raw_link = str(entry.get("link") or "").strip()
+        link = normalize_url(raw_link)
         if not raw_title or not link:
+            stats.add_skip("missing_title_or_url")
             continue
         company, title = _extract_company(raw_title, entry, feed)
         description = truncate(
@@ -143,30 +160,41 @@ def parse_feed_bytes(content: bytes | str, feed: Feed) -> tuple[list[Job], Sourc
             Job(
                 title=title,
                 url=link,
+                original_url=raw_link or link,
+                application_url=raw_link or link,
                 company=company,
                 location=location,
                 source=feed.name,
+                source_type="rss",
                 description=description,
                 job_type=job_type,
                 posted_at=posted,
                 external_id=str(entry.get("id") or entry.get("guid") or link),
                 fingerprint=fingerprint(title, company, location, link),
                 raw={
+                    "source_type": "rss",
                     "feed": feed.name,
                     "link": link,
+                    "original_url": raw_link or link,
                     "published": str(entry.get("published") or ""),
                 },
             )
         )
-    return jobs, None
+    stats.parsed_count = len(jobs)
+    return jobs, None, stats
 
 
-def fetch_feed(
+def parse_feed_bytes(content: bytes | str, feed: Feed) -> tuple[list[Job], SourceError | None]:
+    jobs, err, _ = parse_feed_with_stats(content, feed)
+    return jobs, err
+
+
+def fetch_feed_with_stats(
     session: requests.Session,
     feed: Feed,
     timeout: float = 20.0,
     max_bytes: int = 8_000_000,
-) -> tuple[list[Job], SourceError | None]:
+) -> tuple[list[Job], SourceError | None, FetchStats]:
     try:
         raw = request_bytes_with_retry(
             session,
@@ -179,8 +207,20 @@ def fetch_feed(
             },
             max_retries=0,
         )
-        return parse_feed_bytes(raw, feed)
+        return parse_feed_with_stats(raw, feed)
     except requests.RequestException as exc:
-        return [], SourceError(feed.name, f"{type(exc).__name__}: {exc}")
+        return [], SourceError(feed.name, f"{type(exc).__name__}: {exc}"), FetchStats()
     except Exception as exc:  # defensive: one bad feed must not stop the run
-        return [], SourceError(feed.name, f"{type(exc).__name__}: {exc}")
+        return [], SourceError(feed.name, f"{type(exc).__name__}: {exc}"), FetchStats()
+
+
+def fetch_feed(
+    session: requests.Session,
+    feed: Feed,
+    timeout: float = 20.0,
+    max_bytes: int = 8_000_000,
+) -> tuple[list[Job], SourceError | None]:
+    jobs, err, _ = fetch_feed_with_stats(
+        session, feed, timeout=timeout, max_bytes=max_bytes
+    )
+    return jobs, err

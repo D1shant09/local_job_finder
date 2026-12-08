@@ -19,7 +19,7 @@ class RSSConnector(BaseConnector):
         timeout: float = 20.0,
         max_bytes: int = 8_000_000,
     ) -> tuple[list[Job], SourceError | None]:
-        from ..sources import Feed, parse_feed_bytes
+        from ..sources import Feed, parse_feed_with_stats
 
         if not self.source.url:
             return [], SourceError(self.source.name, "missing RSS/Atom feed URL")
@@ -45,7 +45,8 @@ class RSSConnector(BaseConnector):
                 rate_limit_delay=float(opts.get("rate_limit_delay", 0.0)),
                 sleep_fn=self.sleep_fn,
             )
-            jobs, err = parse_feed_bytes(raw, feed)
+            jobs, err, fstats = parse_feed_with_stats(raw, feed)
+            self.last_stats = fstats
             for job in jobs:
                 job.raw.setdefault("source_type", "rss")
                 job.raw.setdefault("original_url", job.raw.get("link") or job.url)

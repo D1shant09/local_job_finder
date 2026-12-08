@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import math
 
 import requests
 
-from .connectors import SourceConfig, fetch_source
+from .connectors import FetchStats, SourceConfig, fetch_source_with_stats
 from .db import Database
 from .eligibility import evaluate
 from .models import AIResult, Job, RunStats
@@ -16,7 +15,7 @@ from .normalize import normalize_job, normalize_url
 from .notion_sync import NotionSync
 from .ollama_client import OllamaClient, OllamaError
 from .search.embeddings import index_job_embeddings
-from .sources import Feed, SourceError, fetch_feed
+from .sources import Feed, SourceError, fetch_feed_with_stats
 
 log = logging.getLogger("jobfinder.pipeline")
 
@@ -51,6 +50,7 @@ class Pipeline:
         self.notion = notion
         self.session = session or requests.Session()
         self.fetcher = fetcher or self._default_fetch
+        self._last_fetch_stats: dict[str, FetchStats] = {}
         self.profile = settings.profile()
 
     # ------------------------------------------------------------------
@@ -110,56 +110,142 @@ class Pipeline:
     # ------------------------------------------------------------------
     def _default_fetch(self, source: Feed | SourceConfig):
         if isinstance(source, SourceConfig):
-            return fetch_source(
+            found, error, fstats = fetch_source_with_stats(
                 self.session,
                 source,
                 timeout=self.settings.http_timeout,
                 max_bytes=self.settings.max_feed_bytes,
             )
-        return fetch_feed(
+            self._last_fetch_stats[source.name] = fstats
+            return found, error
+        found, error, fstats = fetch_feed_with_stats(
             self.session,
             source,
             timeout=self.settings.http_timeout,
             max_bytes=self.settings.max_feed_bytes,
         )
+        self._last_fetch_stats[source.name] = fstats
+        return found, error
+
+    @staticmethod
+    def _allocate_quotas(counts: list[int], budget: int) -> list[int]:
+        """Distribute ``budget`` fairly across sources via water-filling.
+
+        Sources with fewer jobs than their share return unused quota to the
+        remaining sources instead of silently truncating larger feeds.
+        ``budget <= 0`` disables capping and returns all items.
+        """
+        if budget <= 0 or sum(counts) <= budget:
+            return list(counts)
+
+        quotas = [0] * len(counts)
+        remaining = budget
+        while remaining > 0:
+            needy = [i for i, count in enumerate(counts) if quotas[i] < count]
+            if not needy:
+                break
+            share = max(1, remaining // len(needy))
+            progressed = False
+            for idx in needy:
+                if remaining <= 0:
+                    break
+                take = min(share, counts[idx] - quotas[idx], remaining)
+                if take > 0:
+                    quotas[idx] += take
+                    remaining -= take
+                    progressed = True
+            if not progressed:
+                break
+        return quotas
 
     def _fetch_all(self, stats: RunStats) -> list[Job]:
-        jobs: list[Job] = []
-        budget = max(1, int(self.settings.max_jobs_per_run))
-        # Share the budget across feeds so feed order cannot starve later feeds.
-        per_feed = max(1, math.ceil(budget / max(1, len(self.feeds))))
-        fetched_total = 0
+        self._last_fetch_stats.clear()
+        budget = int(self.settings.max_jobs_per_run)
+        fetched_batches: list[tuple[Feed | SourceConfig, list[Job]]] = []
+
         for feed in self.feeds:
-            found, error = self.fetcher(feed)
+            src_kind = getattr(feed, "kind", "rss") or "rss"
+            src_stats = stats.source_stats(feed.name, kind=src_kind)
+            result = self.fetcher(feed)
+            if isinstance(result, tuple) and len(result) == 3:
+                found, error, fstats = result
+            else:
+                found, error = result
+                fstats = self._last_fetch_stats.get(feed.name)
+
+            if fstats is not None:
+                raw_count = max(fstats.raw_count, len(found))
+                for reason, count in fstats.skipped_reasons.items():
+                    stats.add_skip(feed.name, f"parse:{reason}", count, kind=src_kind)
+            else:
+                raw_count = len(found)
+
+            src_stats.fetched += raw_count
+            src_stats.parsed += len(found)
+            stats.fetched += raw_count
+            stats.parsed += len(found)
+
             if error:
                 message = error.error if isinstance(error, SourceError) else str(error)
-                stats.errors.append(f"feed {feed.name}: {message}")
+                err_msg = f"feed {feed.name}: {message}"
+                stats.errors.append(err_msg)
+                src_stats.errors.append(message)
                 log.warning("feed %s failed: %s", feed.name, message)
                 continue
+
+            log.info("feed %s: %d entries (raw=%d)", feed.name, len(found), raw_count)
+            fetched_batches.append((feed, list(found)))
+
+        quotas = self._allocate_quotas(
+            [len(found) for _, found in fetched_batches], budget
+        )
+        jobs: list[Job] = []
+        for (feed, found), quota in zip(fetched_batches, quotas):
+            kept = found[:quota]
+            dropped = len(found) - len(kept)
+            if dropped > 0:
+                stats.add_skip(feed.name, "budget_cap", dropped)
+                log.info(
+                    "feed %s: capped %d job(s) at %d by MAX_JOBS_PER_RUN=%d",
+                    feed.name,
+                    dropped,
+                    quota,
+                    budget,
+                )
+
             if (
                 isinstance(feed, SourceConfig)
                 and feed.kind not in {"rss", "atom"}
                 and found
+                and dropped == 0
             ):
                 active_urls = {
                     normalize_url(j.url) for j in found if (j.url or "").strip()
                 }
+                active_ext_ids = {
+                    j.external_id.strip() for j in found if (j.external_id or "").strip()
+                }
                 if active_urls:
-                    deactivated = self.db.mark_inactive_missing(feed.name, active_urls)
+                    deactivated = self.db.mark_inactive_missing(
+                        feed.name, active_urls, active_external_ids=active_ext_ids
+                    )
                     if deactivated:
+                        src_stats = stats.source_stats(feed.name, kind=feed.kind)
+                        src_stats.closed_expired += deactivated
+                        stats.closed_expired += deactivated
                         log.info(
                             "source %s: marked %d closed posting(s) inactive",
                             feed.name,
                             deactivated,
                         )
-            fetched_total += len(found)
-            log.info("feed %s: %d entries", feed.name, len(found))
-            jobs.extend(found[:per_feed])
-        stats.fetched = fetched_total
-        return jobs[:budget]
+            jobs.extend(kept)
+        return jobs
 
     # ------------------------------------------------------------------
-    def _score_and_sync(self, job: Job, job_id: int, stats: RunStats) -> None:
+    def _score_and_sync(
+        self, job: Job, job_id: int, stats: RunStats, src_name: str = ""
+    ) -> None:
+        src_stats = stats.source_stats(src_name or job.source or "unknown", kind=job.source_type or "rss")
         if self.ollama is None:
             stats.ai_unavailable += 1
             return
@@ -170,10 +256,12 @@ class Pipeline:
             self.db.set_status(db_id, "ai_failed", str(exc))
             stats.ai_unavailable += 1
             stats.errors.append(f"ai {job.display()}: {exc}")
+            src_stats.errors.append(f"ai {job.display()}: {exc}")
             log.warning("Ollama scoring failed for %s: %s", job.display(), exc)
             return
 
         stats.scored += 1
+        src_stats.scored += 1
         db_id = job.id or job_id
         if ai.score < self.settings.min_match_score:
             self.db.set_evaluation(db_id, ai, status="scored")
@@ -182,6 +270,7 @@ class Pipeline:
                 f"match score {ai.score} below threshold {self.settings.min_match_score}",
             )
             stats.rejected += 1
+            src_stats.rejected += 1
             return
 
         self.db.set_evaluation(db_id, ai, status="scored")
@@ -195,6 +284,7 @@ class Pipeline:
             page_id = self.notion.sync(job, ai, self.settings.notion_status)
             self.db.mark_synced(db_id, page_id)
             stats.synced += 1
+            src_stats.synced += 1
             log.info("synced %s → %s", job.display(), page_id)
         except Exception as exc:
             self.db.mark_sync_failed(
@@ -203,7 +293,9 @@ class Pipeline:
                 max_attempts=self.settings.sync_max_attempts,
             )
             stats.sync_failed += 1
-            stats.errors.append(f"notion {job.display()}: {type(exc).__name__}: {exc}")
+            err_msg = f"notion {job.display()}: {type(exc).__name__}: {exc}"
+            stats.errors.append(err_msg)
+            src_stats.errors.append(err_msg)
             log.warning("Notion sync failed for %s: %s", job.display(), exc)
 
     # ------------------------------------------------------------------
@@ -251,22 +343,77 @@ class Pipeline:
                 stats.errors.append(f"{job.display()}: {type(exc).__name__}: {exc}")
 
     def _ingest(self, job: Job, stats: RunStats) -> None:
-        normalize_job(job)
-        job_id, is_new = self.db.add_job(job)
-        job.id = job_id
-        if not is_new:
-            stats.duplicates += 1
+        src_name = job.source or "unknown"
+        src_kind = job.source_type or "rss"
+        src_stats = stats.source_stats(src_name, kind=src_kind)
+        if not (job.title or "").strip() or not (job.url or "").strip():
+            stats.add_skip(src_name, "missing_title_or_url", kind=src_kind)
             return
+        try:
+            normalize_job(job)
+        except Exception as exc:
+            stats.normalization_failed += 1
+            src_stats.normalization_failed += 1
+            stats.add_skip(src_name, f"normalization_failed:{type(exc).__name__}", kind=src_kind)
+            err_msg = f"normalize {job.display()}: {type(exc).__name__}: {exc}"
+            stats.errors.append(err_msg)
+            src_stats.errors.append(err_msg)
+            log.warning("normalization failed for %s: %s", job.display(), exc)
+            return
+
+        upsert = self.db.upsert_job(job, max_age_days=self.settings.max_age_days)
+        job_id = upsert.job_id
+        job.id = job_id
+
+        if not upsert.is_new:
+            stats.duplicates += 1
+            stats.exact_duplicates += 1
+            src_stats.exact_duplicates += 1
+            if upsert.outcome in {"updated", "reopened"}:
+                stats.updated += 1
+                src_stats.updated += 1
+            if upsert.reopened:
+                stats.reopened += 1
+                src_stats.reopened += 1
+            # Avoid duplicate AI scoring or redundant re-rejection on unchanged jobs.
+            already_scored = self.db.has_ai_evaluation(job_id)
+            should_reeval = upsert.content_changed or (
+                upsert.reopened
+                and not already_scored
+                and upsert.previous_status != "rejected"
+            )
+            if should_reeval:
+                decision = evaluate(job, self.settings)
+                if not decision.eligible:
+                    self.db.mark_rejected(job_id, decision.reason_text)
+                    stats.rejected += 1
+                    src_stats.rejected += 1
+                    log.info("rejected %s: %s", job.display(), decision.reason_text)
+                    return
+                stats.eligible_for_ai += 1
+                src_stats.eligible_for_ai += 1
+                self._score_and_sync(job, job_id, stats, src_name=src_name)
+            return
+
         stats.new += 1
+        stats.inserted += 1
+        src_stats.new += 1
+        src_stats.inserted += 1
+        if upsert.probable_duplicate_of is not None:
+            stats.probable_duplicates += 1
+            src_stats.probable_duplicates += 1
 
         decision = evaluate(job, self.settings)
         if not decision.eligible:
             self.db.mark_rejected(job_id, decision.reason_text)
             stats.rejected += 1
+            src_stats.rejected += 1
             log.info("rejected %s: %s", job.display(), decision.reason_text)
             return
 
-        self._score_and_sync(job, job_id, stats)
+        stats.eligible_for_ai += 1
+        src_stats.eligible_for_ai += 1
+        self._score_and_sync(job, job_id, stats, src_name=src_name)
 
     # ------------------------------------------------------------------
     def run(self) -> RunStats:
@@ -286,6 +433,10 @@ class Pipeline:
                         f"{job.display()}: {type(exc).__name__}: {exc}"
                     )
                     log.exception("job processing failed: %s", job.display())
+            expired = self.db.mark_expired(self.settings.max_age_days)
+            if expired:
+                stats.closed_expired += expired
+                log.info("marked %d expired job(s) inactive", expired)
             embed_model = str(getattr(self.settings, "ollama_embed_model", "") or "").strip()
             if self.ollama is not None and embed_model:
                 try:

@@ -13,6 +13,7 @@ from ..models import Job
 from ..normalize import collapse_ws, fingerprint, normalize_url, parse_date, truncate
 from .base import (
     BaseConnector,
+    FetchStats,
     SourceConfig,
     SourceError,
     clean_html_text,
@@ -188,6 +189,7 @@ class WorkdayConnector(BaseConnector):
                 break
 
         company = self.source.company or humanize_slug(tenant)
+        fstats = FetchStats(raw_count=len(postings))
         jobs: list[Job] = []
         detail_count = 0
 
@@ -235,6 +237,7 @@ class WorkdayConnector(BaseConnector):
                 original_url = detail_ext_url
             canonical_url = normalize_url(original_url)
             if not title or not canonical_url:
+                fstats.add_skip("missing_title_or_url")
                 continue
 
             location = collapse_ws(
@@ -305,4 +308,6 @@ class WorkdayConnector(BaseConnector):
                     },
                 )
             )
+        fstats.parsed_count = len(jobs)
+        self.last_stats = fstats
         return jobs, None

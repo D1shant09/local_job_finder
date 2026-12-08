@@ -8,6 +8,7 @@ from ..models import Job
 from ..normalize import collapse_ws, fingerprint, normalize_url, parse_date, truncate
 from .base import (
     BaseConnector,
+    FetchStats,
     SourceConfig,
     SourceError,
     clean_html_text,
@@ -130,11 +131,14 @@ class AshbyConnector(BaseConnector):
             or collapse_ws(str(data.get("organizationName") or ""))
             or humanize_slug(board)
         )
+        fstats = FetchStats(raw_count=len(data["jobs"]))
         jobs: list[Job] = []
         for item in data["jobs"]:
             if not isinstance(item, dict):
+                fstats.add_skip("invalid_item")
                 continue
             if item.get("isListed") is False:
+                fstats.add_skip("unlisted")
                 continue
 
             title = collapse_ws(str(item.get("title") or ""))
@@ -144,6 +148,7 @@ class AshbyConnector(BaseConnector):
             application_url = str(item.get("applyUrl") or original_url).strip()
             canonical_url = normalize_url(original_url)
             if not title or not canonical_url:
+                fstats.add_skip("missing_title_or_url")
                 continue
 
             location = collapse_ws(str(item.get("location") or ""))
@@ -205,4 +210,6 @@ class AshbyConnector(BaseConnector):
                     },
                 )
             )
+        fstats.parsed_count = len(jobs)
+        self.last_stats = fstats
         return jobs, None

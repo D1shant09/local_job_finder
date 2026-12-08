@@ -62,26 +62,186 @@
       }
     },
     {
-      "name": "Lever — Example Company",
+      "name": "Greenhouse — Postman",
+      "kind": "greenhouse",
+      "identifier": "postman",
+      "company": "Postman",
+      "enabled": true
+    },
+    {
+      "name": "Greenhouse — Instawork",
+      "kind": "greenhouse",
+      "identifier": "instawork",
+      "company": "Instawork",
+      "enabled": true
+    },
+    {
+      "name": "Greenhouse — Stripe",
+      "kind": "greenhouse",
+      "identifier": "stripe",
+      "company": "Stripe",
+      "enabled": true
+    },
+    {
+      "name": "Ashby — Plane",
+      "kind": "ashby",
+      "identifier": "plane",
+      "company": "Plane",
+      "enabled": true,
+      "options": {
+        "include_compensation": true
+      }
+    },
+    {
+      "name": "Ashby — Sarvam AI",
+      "kind": "ashby",
+      "identifier": "sarvamai",
+      "company": "Sarvam AI",
+      "enabled": true,
+      "options": {
+        "include_compensation": true
+      }
+    },
+    {
+      "name": "Ashby — AiPrise",
+      "kind": "ashby",
+      "identifier": "AiPrise",
+      "company": "AiPrise",
+      "enabled": true,
+      "options": {
+        "include_compensation": true
+      }
+    },
+    {
+      "name": "Ashby — Avoca",
+      "kind": "ashby",
+      "identifier": "Avoca",
+      "company": "Avoca",
+      "enabled": true,
+      "options": {
+        "include_compensation": true
+      }
+    },
+    {
+      "name": "Lever — Tala",
       "kind": "lever",
-      "identifier": "example",
-      "company": "Example Company",
-      "enabled": false,
+      "identifier": "tala",
+      "company": "Tala",
+      "enabled": true,
       "options": {
         "region": "us"
       }
     },
     {
-      "name": "Workday — Example Company",
-      "kind": "workday",
-      "url": "https://example.wd5.myworkdayjobs.com/en-US/External",
-      "company": "Example Company",
-      "enabled": false,
+      "name": "Lever — Meesho",
+      "kind": "lever",
+      "identifier": "meesho",
+      "company": "Meesho",
+      "enabled": true,
       "options": {
-        "fetch_details": true,
-        "max_pages": 3,
+        "region": "us"
+      }
+    },
+    {
+      "name": "Workday — NVIDIA",
+      "kind": "workday",
+      "url": "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite",
+      "company": "NVIDIA",
+      "enabled": true,
+      "options": {
+        "fetch_details": false,
+        "max_pages": 2,
         "page_size": 20,
         "rate_limit_delay": 0.25
+      }
+    },
+    {
+      "name": "Workday — Visa",
+      "kind": "workday",
+      "url": "https://visa.wd5.myworkdayjobs.com/Visa_Careers",
+      "company": "Visa",
+      "enabled": true,
+      "options": {
+        "fetch_details": false,
+        "max_pages": 2,
+        "page_size": 20,
+        "rate_limit_delay": 0.25
+      }
+    },
+    {
+      "name": "SmartRecruiters — Visa",
+      "kind": "smartrecruiters",
+      "identifier": "Visa",
+      "company": "Visa",
+      "enabled": true,
+      "options": {
+        "page_size": 50,
+        "max_pages": 2,
+        "fetch_details": true,
+        "max_detail_fetches": 25
+      }
+    },
+    {
+      "name": "SmartRecruiters — Bosch Group",
+      "kind": "smartrecruiters",
+      "identifier": "BoschGroup",
+      "company": "Bosch Group",
+      "enabled": true,
+      "options": {
+        "page_size": 50,
+        "max_pages": 2,
+        "fetch_details": true,
+        "max_detail_fetches": 25
+      }
+    },
+    {
+      "name": "Workable — Fortanix",
+      "kind": "workable",
+      "identifier": "fortanix",
+      "company": "Fortanix",
+      "enabled": true
+    },
+    {
+      "name": "Workable — YouTrip",
+      "kind": "workable",
+      "identifier": "youtrip",
+      "company": "YouTrip",
+      "enabled": true
+    },
+    {
+      "name": "Recruitee — Aftershoot",
+      "kind": "recruitee",
+      "identifier": "aftershoot",
+      "company": "Aftershoot",
+      "enabled": true
+    },
+    {
+      "name": "Recruitee — Toku",
+      "kind": "recruitee",
+      "identifier": "toku",
+      "company": "Toku",
+      "enabled": true
+    },
+    {
+      "name": "Teamtailor — Windsor.ai",
+      "kind": "teamtailor",
+      "url": "https://windsorai.teamtailor.com",
+      "company": "Windsor.ai",
+      "enabled": true,
+      "options": {
+        "fetch_details": true,
+        "max_detail_fetches": 25
+      }
+    },
+    {
+      "name": "Teamtailor — Swish Analytics",
+      "kind": "teamtailor",
+      "url": "https://swishanalytics.teamtailor.com",
+      "company": "Swish Analytics",
+      "enabled": true,
+      "options": {
+        "fetch_details": true,
+        "max_detail_fetches": 25
       }
     }
   ]
